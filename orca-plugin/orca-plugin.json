@@ -1,0 +1,108 @@
+{
+  "manifestVersion": 2,
+  "id": "ticker-watch",
+  "name": "Ticker Watch",
+  "version": "0.2.0",
+  "description": "Live quotes from the ticker-watch daemon in Orca's status bar and a sidebar panel.",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "quotes",
+        "title": "Ticker Watch",
+        "icon": "bar-chart-3",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "ticker-watch.toggleSidebar",
+        "title": "Ticker Watch: Toggle Sidebar",
+        "action": "sidebar.right.toggle"
+      },
+      {
+        "id": "ticker-watch.startDaemon",
+        "title": "Ticker Watch: Start Daemon"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "quote-1",
+        "text": "ticker-watch",
+        "icon": "bar-chart-3",
+        "tooltip": "Ticker Watch: waiting for quotes",
+        "command": "ticker-watch.toggleSidebar"
+      },
+      {
+        "id": "quote-2",
+        "text": "",
+        "tooltip": "Ticker Watch",
+        "command": "ticker-watch.toggleSidebar"
+      },
+      {
+        "id": "quote-3",
+        "text": "",
+        "tooltip": "Ticker Watch",
+        "command": "ticker-watch.toggleSidebar"
+      },
+      {
+        "id": "quote-4",
+        "text": "",
+        "tooltip": "Ticker Watch",
+        "command": "ticker-watch.toggleSidebar"
+      }
+    ],
+    "settings": [
+      {
+        "key": "statusBarSymbols",
+        "title": "Symbols in the status bar",
+        "description": "How many quotes the status bar shows at once (0 hides them). The rest rotate in.",
+        "type": "integer",
+        "default": 3,
+        "minimum": 0,
+        "maximum": 4
+      },
+      {
+        "key": "rotateSeconds",
+        "title": "Seconds per status bar page",
+        "description": "How long each group of symbols stays before the next one rotates in.",
+        "type": "integer",
+        "default": 6,
+        "minimum": 2,
+        "maximum": 120
+      },
+      {
+        "key": "showNames",
+        "title": "Show names instead of codes",
+        "description": "Tencent rather than 0700.HK, in the status bar.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "executable",
+        "title": "ticker-watch executable",
+        "description": "Name or full path of the ticker-watch command, used to start the daemon and edit the watchlist.",
+        "type": "string",
+        "default": "ticker-watch"
+      },
+      {
+        "key": "cachePath",
+        "title": "Cache file",
+        "description": "Leave empty for the default, ~/.cache/ticker-watch/latest.json.",
+        "type": "string",
+        "default": ""
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    }
+  ]
+}
