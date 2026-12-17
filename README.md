@@ -35,7 +35,7 @@ XAU 3,675.54 ▲0.5% | GSPC 6,974.08 ▲1.2% | NVDA 126.02 ▲2.2% ovn | HSI 21,
 | Gold and silver spot (`XAUUSD`, `XAGUSD`), COMEX (`GC=F`, `SI=F`, `HG=F`, `CL=F`) | Tencent quote feed | Updates every few seconds. Yahoo has no spot gold and is 10 minutes behind on COMEX. |
 | US stocks and ETFs | Yahoo only: the streaming socket, plus a poll of its quote endpoint every 10s | Regular session: the stream, tick by tick; the poll supplies the price before the first tick and for a symbol the stream is quiet on. After hours: the poll alone. It gives the overnight price where Yahoo has one, otherwise the last pre- or post-market price, so a symbol shows the same thing after a restart as before it. Tencent is only the fallback for a symbol Yahoo does not answer for. |
 | US indices | Tencent quote feed | Polled every `refresh_seconds`. |
-| Crypto | Yahoo's streaming socket, plus a Yahoo poll every 30s | Tick by tick. |
+| Crypto | Yahoo only: the streaming socket, plus a poll of its quote endpoint every 10s | Tick by tick. Both report Yahoo's own figure for the day's change, so the percentage does not jump between two baselines. |
 
 The newest price wins, judged by the timestamp the source put on it. If a source fails, the last known price stays on screen. A symbol the Tencent feed does not carry falls back to Yahoo automatically.
 
