@@ -2,17 +2,19 @@
 
 Routing in ``auto`` mode:
 
-* Hong Kong, US, index and commodity symbols are polled from Tencent every
+* Hong Kong, index and commodity symbols are polled from Tencent every
   ``refresh_seconds`` (real time, one request for all of them).
-* Crypto is polled from Yahoo, no more often than YAHOO_MIN_POLL_SECONDS.
-* Anything Tencent cannot serve falls back to the Yahoo poll.
-* Yahoo's streaming socket overlays crypto ticks as they happen, and US ticks
-  during the regular session.
-* Outside the regular US session, US symbols have one source: a poll of Yahoo's
-  quote endpoint. It returns the overnight price where Yahoo carries the symbol
-  overnight and the last pre- or post-market price otherwise, so a symbol shows
-  the same thing after a restart as before it. Stream ticks for those sessions
-  are not used: the stream is silent on some symbols it does carry.
+* US stocks and ETFs come from Yahoo alone. During the regular session the
+  streaming socket is the feed; a poll of Yahoo's quote endpoint (one request
+  for all of them) supplies the price before the first tick and for a symbol
+  the stream is quiet on. Outside the regular session only that poll is used:
+  it returns the overnight price where Yahoo carries the symbol overnight and
+  the last pre- or post-market price otherwise, so a symbol shows the same
+  thing after a restart as before it.
+* Crypto is streamed from Yahoo too, with a poll no more often than
+  YAHOO_MIN_POLL_SECONDS behind it.
+* Anything a source cannot serve falls back: Tencent to the Yahoo poll, the
+  US quote poll to Tencent.
 
 The newest price wins, judged by the time the source stamped on it. A failed
 fetch never erases a price that was already known.
@@ -30,12 +32,12 @@ from ticker_watch.models import AppConfig, InstrumentConfig, Quote
 # Yahoo rate-limits aggressive polling, and each symbol is its own request.
 YAHOO_MIN_POLL_SECONDS = 30.0
 
-# How often US symbols are polled outside the regular session: one request for all
-# of them, so this can run faster than the per-symbol poll above.
-YAHOO_AFTER_HOURS_POLL_SECONDS = 10.0
+# How often Yahoo's quote endpoint is polled for US symbols: one request for all of
+# them, so this can run faster than the per-symbol poll above.
+YAHOO_US_POLL_SECONDS = 10.0
 
 _TENCENT_TYPES = ("hk", "us", "index", "commodity")
-_EXTENDED_HOURS_TYPES = ("us",)
+_YAHOO_US_TYPES = ("us",)
 
 
 def _now() -> float:
@@ -63,10 +65,10 @@ def _make_yahoo() -> QuoteProvider:
     return YahooProvider()
 
 
-def _make_yahoo_extended() -> QuoteProvider:
-    from ticker_watch.yahoo_provider import YahooExtendedHours
+def _make_yahoo_us() -> QuoteProvider:
+    from ticker_watch.yahoo_provider import YahooUSQuotes
 
-    return YahooExtendedHours()
+    return YahooUSQuotes()
 
 
 def _make_stream(symbols: list[str], logger: logging.Logger) -> Any:
@@ -79,7 +81,7 @@ def default_provider_factories() -> dict[str, Callable[[], QuoteProvider]]:
     return {
         "tencent": _make_tencent,
         "yahoo": _make_yahoo,
-        "yahoo_extended": _make_yahoo_extended,
+        "yahoo_us": _make_yahoo_us,
     }
 
 
@@ -111,6 +113,15 @@ class QuoteBook:
             return
 
         update: dict[str, Any] = {}
+        if (
+            quote.source != current.source
+            and quote.quote_time is not None
+            and quote.quote_time == current.quote_time
+            and quote.price == current.price
+        ):
+            # The same print seen through a second channel (Yahoo's stream and its
+            # quote poll): it is not a change of source.
+            update["source"] = current.source
         if quote.currency is None and current.currency:
             update["currency"] = current.currency
         if quote.name in (None, quote.symbol) and current.name:
@@ -172,8 +183,8 @@ class QuoteEngine:
         self._book = QuoteBook()
         self._items = {item.symbol: item for item in config.watchlist}
         self._stream: Any = None
-        # US symbols whose pre-market, post-market and overnight prices come from the poll.
-        self._after_hours_polled: set[str] = set()
+        # US symbols served by Yahoo's quote poll, in every session.
+        self._yahoo_us: set[str] = set()
         self._routes = self._plan(config, provider, factories or default_provider_factories())
 
         if provider is None and config.stream and config.provider != "tencent" and stream_factory:
@@ -223,8 +234,8 @@ class QuoteEngine:
                 quote = tick_to_quote(item, tick, now) if item else None
                 if quote is None:
                     continue
-                if quote.session and quote.symbol in self._after_hours_polled:
-                    # One source per session: after hours that is the poll.
+                if quote.session and quote.symbol in self._yahoo_us:
+                    # After hours the poll alone decides what a US symbol shows.
                     continue
                 self._book.apply(quote)
         return self._book.snapshot(self.config.watchlist, now, self.source)
@@ -252,18 +263,17 @@ class QuoteEngine:
         if config.provider == "tencent":
             return [_Route("tencent", factories["tencent"], refresh, watchlist)]
 
-        realtime = [item for item in watchlist if item.type in _TENCENT_TYPES]
+        us_factory = factories.get("yahoo_us")
+        us = [item for item in watchlist if item.type in _YAHOO_US_TYPES] if us_factory else []
+        realtime = [item for item in watchlist if item.type in _TENCENT_TYPES and item not in us]
         rest = [item for item in watchlist if item.type not in _TENCENT_TYPES]
         yahoo = _Route("yfinance", factories["yahoo"], yahoo_interval, rest)
         tencent = _Route("tencent", factories["tencent"], refresh, realtime, fallback=yahoo)
         routes = [tencent, yahoo]
-
-        extended = [item for item in realtime if item.type in _EXTENDED_HOURS_TYPES]
-        extended_factory = factories.get("yahoo_extended")
-        if extended and extended_factory is not None:
-            interval = max(refresh, YAHOO_AFTER_HOURS_POLL_SECONDS)
-            routes.append(_Route(yahoo.name, extended_factory, interval, extended, note="-afterhours"))
-            self._after_hours_polled = {item.symbol for item in extended}
+        if us and us_factory is not None:
+            interval = max(refresh, YAHOO_US_POLL_SECONDS)
+            routes.append(_Route(yahoo.name, us_factory, interval, us, fallback=tencent, note="-us"))
+            self._yahoo_us = {item.symbol for item in us}
         return routes
 
     def _launch(self, route: _Route, now: float) -> None:
