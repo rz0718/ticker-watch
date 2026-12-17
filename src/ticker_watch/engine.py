@@ -8,6 +8,10 @@ Routing in ``auto`` mode:
 * Anything Tencent cannot serve falls back to the Yahoo poll.
 * Yahoo's streaming socket overlays US and crypto ticks as they happen,
   including pre-market, post-market and overnight prints.
+* Outside the regular US session, Yahoo is also polled for each US symbol's
+  last pre- or post-market price. The stream only speaks when a trade happens,
+  and for some symbols (SOXL, for one) it carries no overnight trades at all,
+  so without this they would sit at the 16:00 close until the next open.
 
 The newest price wins, judged by the time the source stamped on it. A failed
 fetch never erases a price that was already known.
@@ -25,7 +29,12 @@ from ticker_watch.models import AppConfig, InstrumentConfig, Quote
 # Yahoo rate-limits aggressive polling, and each symbol is its own request.
 YAHOO_MIN_POLL_SECONDS = 30.0
 
+# How often US symbols are checked for a pre- or post-market print outside the
+# regular session. The provider itself rests overnight, when the print cannot change.
+YAHOO_EXTENDED_POLL_SECONDS = 60.0
+
 _TENCENT_TYPES = ("hk", "us", "index", "commodity")
+_EXTENDED_HOURS_TYPES = ("us",)
 
 
 def _now() -> float:
@@ -53,6 +62,12 @@ def _make_yahoo() -> QuoteProvider:
     return YahooProvider()
 
 
+def _make_yahoo_extended() -> QuoteProvider:
+    from ticker_watch.yahoo_provider import YahooExtendedHours
+
+    return YahooExtendedHours()
+
+
 def _make_stream(symbols: list[str], logger: logging.Logger) -> Any:
     from ticker_watch.yahoo_stream import YahooStream
 
@@ -60,7 +75,11 @@ def _make_stream(symbols: list[str], logger: logging.Logger) -> Any:
 
 
 def default_provider_factories() -> dict[str, Callable[[], QuoteProvider]]:
-    return {"tencent": _make_tencent, "yahoo": _make_yahoo}
+    return {
+        "tencent": _make_tencent,
+        "yahoo": _make_yahoo,
+        "yahoo_extended": _make_yahoo_extended,
+    }
 
 
 class QuoteBook:
@@ -125,6 +144,8 @@ class _Route:
     interval: float
     instruments: list[InstrumentConfig]
     fallback: "_Route | None" = None
+    # Tells two routes to the same source apart in the log.
+    note: str = ""
     provider: QuoteProvider | None = None
     extra: dict[str, InstrumentConfig] = field(default_factory=dict)
     next_due: float = 0.0
@@ -162,11 +183,13 @@ class QuoteEngine:
 
     @property
     def source(self) -> str:
-        return "+".join(route.name for route in self._routes if route.targets()) or "none"
+        names = [route.name for route in self._routes if route.targets()]
+        return "+".join(dict.fromkeys(names)) or "none"
 
     def describe(self) -> str:
         parts = [
-            f"{route.name}[{' '.join(item.symbol for item in route.instruments)}]@{route.interval:g}s"
+            f"{route.name}{route.note}[{' '.join(item.symbol for item in route.instruments)}]"
+            f"@{route.interval:g}s"
             for route in self._routes
             if route.instruments
         ]
@@ -226,7 +249,14 @@ class QuoteEngine:
         rest = [item for item in watchlist if item.type not in _TENCENT_TYPES]
         yahoo = _Route("yfinance", factories["yahoo"], yahoo_interval, rest)
         tencent = _Route("tencent", factories["tencent"], refresh, realtime, fallback=yahoo)
-        return [tencent, yahoo]
+        routes = [tencent, yahoo]
+
+        extended = [item for item in realtime if item.type in _EXTENDED_HOURS_TYPES]
+        extended_factory = factories.get("yahoo_extended")
+        if extended and extended_factory is not None:
+            interval = max(refresh, YAHOO_EXTENDED_POLL_SECONDS)
+            routes.append(_Route(yahoo.name, extended_factory, interval, extended, note="-prepost"))
+        return routes
 
     def _launch(self, route: _Route, now: float) -> None:
         targets = route.targets()

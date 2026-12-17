@@ -25,7 +25,7 @@ ticker-watch watch           # live table
 XAU 3,675.54 ▲0.5% | GSPC 6,974.08 ▲1.2% | NVDA 126.02 ▲2.2% ovn | HSI 21,881 ▼0.3% | 0700.HK 340.40 ▼0.6% | BTC 44,707 ▲1.6%
 ```
 
-`ovn`, `pre` and `post` mark a US price from the overnight, pre-market or post-market session. A trailing `?` after a price means that symbol has not been confirmed for a while although the rest of the cache is updating.
+`ovn`, `pre` and `post` mark a US price from the overnight, pre-market or post-market session; its change is measured from the regular close. Yahoo carries overnight trades for some symbols only (NVDA, AAPL, SPY and QQQ had them when checked; SOXL, SOXS and SMH did not): the others show their last post-market price, tagged `post`, until pre-market opens. A trailing `?` after a price means that symbol has not been confirmed for a while although the rest of the cache is updating.
 
 ## What Is Real-Time
 
@@ -33,7 +33,7 @@ XAU 3,675.54 ▲0.5% | GSPC 6,974.08 ▲1.2% | NVDA 126.02 ▲2.2% ovn | HSI 21,
 | --- | --- | --- |
 | Hong Kong stocks and indices | Tencent quote feed, polled every `refresh_seconds` | Live. Yahoo is 15 minutes behind for Hong Kong. |
 | Gold and silver spot (`XAUUSD`, `XAGUSD`), COMEX (`GC=F`, `SI=F`, `HG=F`, `CL=F`) | Tencent quote feed | Updates every few seconds. Yahoo has no spot gold and is 10 minutes behind on COMEX. |
-| US stocks, ETFs and indices | Tencent quote feed, plus Yahoo's streaming socket | Regular session from the poll; pre-market, post-market and overnight prints from the stream. |
+| US stocks, ETFs and indices | Tencent quote feed, plus Yahoo's streaming socket and a Yahoo poll outside regular hours | Regular session from the Tencent poll; pre-market, post-market and overnight prints from the stream. Outside the regular session the last pre- or post-market price is also polled once a minute, so a symbol the stream is silent on does not sit at the 16:00 close. |
 | Crypto | Yahoo's streaming socket, plus a Yahoo poll every 30s | Tick by tick. |
 
 The newest price wins, judged by the timestamp the source put on it. If a source fails, the last known price stays on screen. A symbol the Tencent feed does not carry falls back to Yahoo automatically.
