@@ -165,6 +165,16 @@ With [claude-hud](https://github.com/jarrodwatts/claude-hud) there is also a bui
 ... node "${plugin_dir}dist/index.js" --extra-cmd "ticker-watch status --format hud --max-symbols 2 --rotate"
 ```
 
+### Orca
+
+`orca-plugin/` is a plugin for [Orca](https://github.com/stablyai/orca). It shows the quotes in Orca's own status bar, coloured by direction and rotating through the watchlist, and adds a sidebar panel with the full list. It reads the same cache, so the daemon must be running.
+
+```bash
+orca plugin install /path/to/ticker-watch/orca-plugin
+```
+
+Orca asks you to approve it first, because the plugin runs its own worker (to read the cache file and to run `ticker-watch daemon start`, `add` and `remove` when you press those buttons). See [orca-plugin/README.md](orca-plugin/README.md).
+
 ### Any terminal
 
 Run `ticker-watch watch` in a split pane. When the daemon is running it only redraws the daemon's cache, so several panes cost nothing extra.
