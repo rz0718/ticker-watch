@@ -109,6 +109,25 @@ class FakeStream:
         return ticks
 
 
+class FakeCoinbase(FakeStream):
+    def __init__(self, symbols, logger) -> None:
+        super().__init__(symbols, logger)
+        self.serves: set[str] = set()
+
+    def serving(self) -> set[str]:
+        return set(self.serves)
+
+
+def coinbase_tick(symbol: str, price: float, moment: datetime, open_24h: float = 44000.0) -> dict:
+    return {
+        "type": "ticker",
+        "product_id": symbol,
+        "price": str(price),
+        "open_24h": str(open_24h),
+        "time": moment.isoformat().replace("+00:00", "Z"),
+    }
+
+
 class Clock:
     def __init__(self) -> None:
         self.now = 1000.0
@@ -130,6 +149,7 @@ def build(
     yahoo: FakeProvider,
     streams: list[FakeStream] | None = None,
     us: "FakeUS | None" = None,
+    coinbase: list[FakeCoinbase] | None = None,
 ):
     def stream_factory(symbols, logger):
         stream = FakeStream(symbols, logger)
@@ -137,10 +157,20 @@ def build(
             streams.append(stream)
         return stream
 
+    def coinbase_factory(symbols, logger):
+        stream = FakeCoinbase(symbols, logger)
+        coinbase.append(stream)
+        return stream
+
     factories = {"tencent": lambda: tencent, "yahoo": lambda: yahoo}
     if us is not None:
         factories["yahoo_quotes"] = lambda: us
-    return QuoteEngine(cfg, factories=factories, stream_factory=stream_factory)
+    return QuoteEngine(
+        cfg,
+        factories=factories,
+        stream_factory=stream_factory,
+        coinbase_factory=coinbase_factory if coinbase is not None else None,
+    )
 
 
 NVDA = item("NVDA", "us")
@@ -560,3 +590,75 @@ def test_crypto_falls_back_to_the_per_symbol_poll(clock) -> None:
 
     assert per_symbol.calls == [["BTC-USD"]]
     assert (quote.price, quote.source) == (45100.0, "yfinance")
+
+
+ETH = item("ETH-USD", "crypto")
+
+
+def test_crypto_comes_from_coinbase_while_it_serves_the_coin(clock) -> None:
+    poll = FakeUS({"BTC-USD": (45100.0, None, T0 + timedelta(seconds=30))})
+    streams: list[FakeStream] = []
+    coinbase: list[FakeCoinbase] = []
+    engine = build(config(BTC, NVDA), FakeProvider("tencent"), FakeProvider("yfinance"), streams, poll, coinbase)
+    feed = coinbase[0]
+
+    assert feed.started and feed.symbols == ["BTC-USD"]
+    assert "coinbase[BTC-USD]" in engine.describe()
+    assert engine.source.endswith("+coinbase")
+
+    # Before Coinbase acknowledges the coin, Yahoo's price is shown.
+    assert by_symbol(engine.refresh(wait=5))["BTC-USD"].source == "yfinance"
+
+    feed.serves = {"BTC-USD"}
+    feed.pending = [coinbase_tick("BTC-USD", 45200.0, T0 + timedelta(seconds=40), open_24h=44000.0)]
+    clock.now += 10
+    quote = by_symbol(engine.refresh(wait=5))["BTC-USD"]
+
+    assert (quote.price, quote.source, quote.currency) == (45200.0, "coinbase", "USD")
+    assert quote.change_percent == pytest.approx(1200 / 44000 * 100)
+
+    # Newer Yahoo prices, from its poll and its stream, are no longer shown.
+    poll.prints["BTC-USD"] = (45300.0, None, T0 + timedelta(seconds=60))
+    streams[0].pending = [tick("BTC-USD", 45400.0, T0 + timedelta(seconds=61), 1)]
+    clock.now += 10
+    quiet = by_symbol(engine.refresh(wait=5))["BTC-USD"]
+
+    assert (quiet.price, quiet.source) == (45200.0, "coinbase")
+    # No trade, but Coinbase still serves the coin: the price counts as confirmed.
+    assert quiet.updated_at > quote.updated_at
+
+
+def test_yahoo_takes_over_when_coinbase_stops_serving_the_coin(clock) -> None:
+    poll = FakeUS({"BTC-USD": (45100.0, None, T0)})
+    coinbase: list[FakeCoinbase] = []
+    engine = build(config(BTC, ETH), FakeProvider("tencent"), FakeProvider("yfinance"), None, poll, coinbase)
+    feed = coinbase[0]
+    feed.serves = {"BTC-USD"}  # ETH-USD: not listed
+    poll.prints["ETH-USD"] = (1395.0, None, T0)
+    feed.pending = [coinbase_tick("BTC-USD", 45200.0, T0 + timedelta(seconds=1))]
+
+    first = by_symbol(engine.refresh(wait=5))
+    assert (first["BTC-USD"].source, first["ETH-USD"].source) == ("coinbase", "yfinance")
+
+    feed.serves = set()  # connection silent too long
+    poll.prints["BTC-USD"] = (45250.0, None, T0 + timedelta(seconds=20))
+    clock.now += 10
+    later = by_symbol(engine.refresh(wait=5))["BTC-USD"]
+
+    assert (later.price, later.source) == (45250.0, "yfinance")
+
+
+def test_coinbase_runs_only_in_auto_mode_with_streaming_on(clock) -> None:
+    for cfg in (config(BTC, provider="yahoo"), config(BTC, stream=False), config(NVDA)):
+        coinbase: list[FakeCoinbase] = []
+        build(cfg, FakeProvider("tencent"), FakeProvider("yfinance"), None, FakeUS(), coinbase)
+        assert coinbase == []
+
+
+def test_close_stops_coinbase_too(clock) -> None:
+    coinbase: list[FakeCoinbase] = []
+    engine = build(config(BTC), FakeProvider("tencent"), FakeProvider("yfinance"), None, FakeUS(), coinbase)
+
+    engine.close()
+
+    assert coinbase[0].stopped

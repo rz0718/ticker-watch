@@ -33,6 +33,9 @@ class YahooStream:
     it has been silent for ``stall_seconds``.
     """
 
+    # Names this stream in the log, which it shares with the engine.
+    label = "yahoo stream"
+
     def __init__(
         self,
         symbols: list[str],
@@ -56,7 +59,7 @@ class YahooStream:
     def start(self) -> None:
         if self._thread is not None or not self.symbols:
             return
-        self._thread = threading.Thread(target=self._run, name="ticker-watch-stream", daemon=True)
+        self._thread = threading.Thread(target=self._run, name=f"ticker-watch-{self.label.replace(' ', '-')}", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
@@ -70,7 +73,7 @@ class YahooStream:
             silent_for = time.monotonic() - self._last_message
         if silent_for > self._stall_seconds:
             # Closing the socket makes listen() return, which triggers a reconnect.
-            self._logger.info("stream silent for %.0fs, reconnecting", silent_for)
+            self._logger.info("%s silent for %.0fs, reconnecting", self.label, silent_for)
             with self._lock:
                 self._last_message = time.monotonic()
             self._close_socket()
@@ -86,11 +89,11 @@ class YahooStream:
                     self._socket = socket
                     self._last_message = time.monotonic()
                 socket.subscribe(self.symbols)
-                self._logger.info("stream connected for %s", " ".join(self.symbols))
+                self._logger.info("%s connected for %s", self.label, " ".join(self.symbols))
                 socket.listen(self._on_message)
             except Exception as exc:
                 if not self._stop.is_set():
-                    self._logger.warning("stream error: %s", exc)
+                    self._logger.warning("%s error: %s", self.label, exc)
             finally:
                 self._close_socket()
             # A connection that delivered ticks was healthy: retry quickly.

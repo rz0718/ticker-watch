@@ -11,8 +11,11 @@ Routing in ``auto`` mode:
   it returns the overnight price where Yahoo carries the symbol overnight and
   the last pre- or post-market price otherwise, so a symbol shows the same
   thing after a restart as before it.
-* Crypto is streamed from Yahoo too, with the same quote poll behind it. Both
-  carry Yahoo's own figure for the day's change, so they agree.
+* Crypto comes from Coinbase's public websocket, tick by tick, for every coin
+  Coinbase lists. Yahoo's stream and quote poll keep running behind it but are
+  only shown for a coin Coinbase does not list, or while Coinbase has been
+  silent for coinbase_stream.SERVE_SECONDS. Both measure the change from the
+  price 24 hours earlier, so a handover does not move the baseline.
 * Anything a source cannot serve falls back: Tencent and the crypto quote poll
   to Yahoo's per-symbol poll (no more often than YAHOO_MIN_POLL_SECONDS), the
   US quote poll to Tencent.
@@ -78,6 +81,12 @@ def _make_stream(symbols: list[str], logger: logging.Logger) -> Any:
     return YahooStream(symbols, logger=logger)
 
 
+def _make_coinbase(symbols: list[str], logger: logging.Logger) -> Any:
+    from ticker_watch.coinbase_stream import CoinbaseStream
+
+    return CoinbaseStream(symbols, logger=logger)
+
+
 def default_provider_factories() -> dict[str, Callable[[], QuoteProvider]]:
     return {
         "tencent": _make_tencent,
@@ -129,6 +138,12 @@ class QuoteBook:
             update["name"] = current.name
         self._quotes[quote.symbol] = quote.model_copy(update=update) if update else quote
 
+    def confirm(self, symbol: str, now: datetime) -> None:
+        """Record that the source still stands by the price on display."""
+        current = self._quotes.get(symbol)
+        if current is not None:
+            self._quotes[symbol] = current.model_copy(update={"updated_at": now})
+
     def error_for(self, symbol: str) -> str | None:
         return self._errors.get(symbol)
 
@@ -177,6 +192,7 @@ class QuoteEngine:
         provider: QuoteProvider | None = None,
         factories: dict[str, Callable[[], QuoteProvider]] | None = None,
         stream_factory: Callable[[list[str], logging.Logger], Any] | None = _make_stream,
+        coinbase_factory: Callable[[list[str], logging.Logger], Any] | None = _make_coinbase,
         logger: logging.Logger | None = None,
     ) -> None:
         self.config = config
@@ -184,21 +200,33 @@ class QuoteEngine:
         self._book = QuoteBook()
         self._items = {item.symbol: item for item in config.watchlist}
         self._stream: Any = None
+        self._coinbase: Any = None
         # US symbols served by Yahoo's quote poll, in every session.
         self._yahoo_us: set[str] = set()
+        self._coinbase_serving: set[str] = set()
         self._routes = self._plan(config, provider, factories or default_provider_factories())
 
-        if provider is None and config.stream and config.provider != "tencent" and stream_factory:
+        streaming = provider is None and config.stream and config.provider != "tencent"
+        if streaming and stream_factory:
             from ticker_watch.yahoo_stream import STREAM_TYPES
 
             symbols = [item.symbol for item in config.watchlist if item.type in STREAM_TYPES]
             if symbols:
                 self._stream = stream_factory(symbols, self._logger)
                 self._stream.start()
+        if streaming and config.provider == "auto" and coinbase_factory:
+            from ticker_watch.coinbase_stream import STREAM_TYPES as COINBASE_TYPES
+
+            symbols = [item.symbol for item in config.watchlist if item.type in COINBASE_TYPES]
+            if symbols:
+                self._coinbase = coinbase_factory(symbols, self._logger)
+                self._coinbase.start()
 
     @property
     def source(self) -> str:
         names = [route.name for route in self._routes if route.targets()]
+        if self._coinbase is not None:
+            names.append("coinbase")
         return "+".join(dict.fromkeys(names)) or "none"
 
     def describe(self) -> str:
@@ -210,11 +238,15 @@ class QuoteEngine:
         ]
         if self._stream is not None:
             parts.append(f"stream[{' '.join(self._stream.symbols)}]")
+        if self._coinbase is not None:
+            parts.append(f"coinbase[{' '.join(self._coinbase.symbols)}]")
         return " ".join(parts)
 
     def refresh(self, wait: float = 0.0) -> list[Quote]:
         """Start any poll that is due, wait up to ``wait`` seconds, and return the watchlist."""
         started = _now()
+        # Coins Coinbase answers for this cycle: Yahoo's prices for them are not shown.
+        self._coinbase_serving = self._coinbase.serving() if self._coinbase is not None else set()
         for route in self._routes:
             if route.thread is None and started >= route.next_due and route.targets():
                 self._launch(route, started)
@@ -238,13 +270,29 @@ class QuoteEngine:
                 if quote.session and quote.symbol in self._yahoo_us:
                     # After hours the poll alone decides what a US symbol shows.
                     continue
+                if quote.symbol in self._coinbase_serving:
+                    continue
                 self._book.apply(quote)
+        if self._coinbase is not None:
+            from ticker_watch.coinbase_stream import tick_to_quote as coinbase_quote
+
+            ticked: set[str] = set()
+            for tick in self._coinbase.drain():
+                item = self._items.get(tick.get("product_id"))
+                quote = coinbase_quote(item, tick, now) if item else None
+                if quote is not None:
+                    self._book.apply(quote)
+                    ticked.add(quote.symbol)
+            # Heartbeats keep coming while a coin does not trade: its price still stands.
+            for symbol in self._coinbase_serving - ticked:
+                self._book.confirm(symbol, now)
         return self._book.snapshot(self.config.watchlist, now, self.source)
 
     def close(self) -> None:
-        if self._stream is not None:
-            self._stream.stop()
-            self._stream = None
+        for stream in (self._stream, self._coinbase):
+            if stream is not None:
+                stream.stop()
+        self._stream = self._coinbase = None
 
     def _plan(
         self,
@@ -324,6 +372,9 @@ class QuoteEngine:
                 continue
             route.thread = None
             for quote in route.result or []:
+                if quote.symbol in self._coinbase_serving:
+                    # Coinbase has it; leave the fallback chain alone as well.
+                    continue
                 self._book.apply(quote)
                 if route.fallback is None or quote.symbol not in self._items:
                     continue
