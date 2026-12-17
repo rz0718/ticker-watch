@@ -35,11 +35,11 @@ XAU 3,675.54 ▲0.5% | GSPC 6,974.08 ▲1.2% | NVDA 126.02 ▲2.2% ovn | HSI 21,
 | Gold and silver spot (`XAUUSD`, `XAGUSD`), COMEX (`GC=F`, `SI=F`, `HG=F`, `CL=F`) | Tencent quote feed | Updates every few seconds. Yahoo has no spot gold and is 10 minutes behind on COMEX. |
 | US stocks and ETFs | Yahoo only: the streaming socket, plus a poll of its quote endpoint every 10s | Regular session: the stream, tick by tick; the poll supplies the price before the first tick and for a symbol the stream is quiet on. After hours: the poll alone. It gives the overnight price where Yahoo has one, otherwise the last pre- or post-market price, so a symbol shows the same thing after a restart as before it. Tencent is only the fallback for a symbol Yahoo does not answer for. |
 | US indices | Tencent quote feed | Polled every `refresh_seconds`. |
-| Crypto | Yahoo only: the streaming socket, plus a poll of its quote endpoint every 10s | Tick by tick. Both report Yahoo's own figure for the day's change, so the percentage does not jump between two baselines. |
+| Crypto | Coinbase's public websocket, for every coin Coinbase lists; Yahoo (its stream and a 10s poll of its quote endpoint) for the rest | Tick by tick, straight from the exchange. Yahoo also takes over a Coinbase coin if Coinbase goes silent for 30 seconds. Both measure the change from the price 24 hours earlier, so the percentage does not jump at a handover. |
 
 The newest price wins, judged by the timestamp the source put on it. If a source fails, the last known price stays on screen. A symbol the Tencent feed does not carry falls back to Yahoo automatically.
 
-Both sources are public, need no key and no login. Neither is an official market-data product, so treat the numbers as indicative.
+All three sources are public, need no key and no login. Tencent and Yahoo are not official market-data products, so treat their numbers as indicative.
 
 ## Commands
 
@@ -85,7 +85,7 @@ ticker-watch preset gold hk    # add two of them
 ```yaml
 refresh_seconds: 5      # how often the cache is rewritten (minimum 1)
 provider: auto          # auto | yahoo | tencent
-stream: true            # overlay Yahoo's streaming ticks
+stream: true            # overlay streaming ticks (Yahoo; Coinbase for crypto)
 watchlist:
   - symbol: XAUUSD
     type: commodity
@@ -98,7 +98,7 @@ watchlist:
     name: Tencent
 ```
 
-- `provider: auto` uses the routing in the table above. `yahoo` uses only Yahoo (poll plus stream). `tencent` uses only the Tencent feed, which has no crypto.
+- `provider: auto` uses the routing in the table above. `yahoo` uses only Yahoo (poll plus stream), crypto included. `tencent` uses only the Tencent feed, which has no crypto.
 - Yahoo is never polled more often than every 30 seconds per symbol, whatever `refresh_seconds` says. The stream covers the gap. The after-hours lookup for US symbols is one request for all of them, every 10 seconds.
 - The daemon re-reads the config every cycle, so `add`, `remove`, `preset` and `config` take effect without a restart.
 
@@ -201,4 +201,4 @@ The foreground loop is `ticker-watch daemon run`. The log is `~/.cache/ticker-wa
 
 ## Safety
 
-Read-only. No account login, no keys, no broker API, no orders. It makes plain HTTPS requests to Yahoo Finance (through `yfinance`) and to Tencent's public quote endpoint (`qt.gtimg.cn`), and opens one WebSocket to Yahoo's streamer when `stream` is on.
+Read-only. No account login, no keys, no broker API, no orders. It makes plain HTTPS requests to Yahoo Finance (through `yfinance`) and to Tencent's public quote endpoint (`qt.gtimg.cn`), and, when `stream` is on, opens one WebSocket to Yahoo's streamer and, for crypto in `auto` mode, one to Coinbase's public feed (`ws-feed.exchange.coinbase.com`).

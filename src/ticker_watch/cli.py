@@ -207,7 +207,7 @@ def config_command(
     ] = None,
     stream: Annotated[
         bool | None,
-        typer.Option("--stream/--no-stream", help="Overlay Yahoo's streaming ticks (US extended hours, crypto)."),
+        typer.Option("--stream/--no-stream", help="Overlay streaming ticks: Yahoo (US, crypto) and Coinbase (crypto)."),
     ] = None,
 ) -> None:
     """Show the data settings, or change them when options are given."""

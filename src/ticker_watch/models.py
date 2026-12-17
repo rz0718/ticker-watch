@@ -42,7 +42,7 @@ class AppConfig(BaseModel):
     # pace; Yahoo polling is throttled separately (see engine.YAHOO_MIN_POLL_SECONDS).
     refresh_seconds: int = Field(default=5, ge=1)
     provider: ProviderName = "auto"
-    # Overlay Yahoo's streaming socket (US pre/post/overnight and crypto ticks).
+    # Overlay streaming sockets: Yahoo's (US and crypto) and, in auto mode, Coinbase's (crypto).
     stream: bool = True
     watchlist: list[InstrumentConfig]
 

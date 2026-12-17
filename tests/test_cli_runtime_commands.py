@@ -150,11 +150,11 @@ def test_once_fetches_writes_cache_and_prints_table(runner: CliRunner, isolated_
 
     assert result.exit_code == 0
     assert "NVDA" in result.output
-    # Real-time classes go to Tencent, crypto to Yahoo.
+    # Real-time classes go to Tencent, crypto to Yahoo (with Coinbase's stream in front).
     assert "0700.HK" in asked["tencent"] and "XAUUSD" in asked["tencent"]
     assert asked["yfinance"] == ["BTC-USD"]
     cache = read_cache()
-    assert cache.source == "tencent+yfinance"
+    assert cache.source == "tencent+yfinance+coinbase"
     assert all(item.error is None for item in cache.quotes)
 
 
