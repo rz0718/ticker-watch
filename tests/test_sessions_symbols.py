@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from ticker_watch.sessions import hk_session, market_state, us_session
+from ticker_watch.sessions import hk_session, market_state, us_extended_session, us_session
 from ticker_watch.symbols import compact_label, normalize_symbol
 
 
@@ -98,3 +98,26 @@ def test_normalize_symbol(typed: str, type_: str | None, expected: str) -> None:
 )
 def test_compact_label(symbol: str, type_: str, expected: str) -> None:
     assert compact_label(symbol, type_) == expected
+
+
+@pytest.mark.parametrize(
+    ("moment", "expected"),
+    [
+        # New York is UTC-5 in December. 2026-12-14 is a Monday.
+        (datetime(2026, 12, 14, 0, 59, tzinfo=timezone.utc), "CLOSED"),  # Sun 19:59
+        (datetime(2026, 12, 14, 1, 0, tzinfo=timezone.utc), "OVERNIGHT"),  # Sun 20:00
+        (datetime(2026, 12, 14, 8, 59, tzinfo=timezone.utc), "OVERNIGHT"),  # Mon 03:59
+        (datetime(2026, 12, 14, 9, 0, tzinfo=timezone.utc), "PRE"),  # Mon 04:00
+        (datetime(2026, 12, 14, 15, 0, tzinfo=timezone.utc), "OPEN"),  # Mon 10:00
+        (datetime(2026, 12, 14, 22, 0, tzinfo=timezone.utc), "POST"),  # Mon 17:00
+        (datetime(2026, 12, 15, 1, 0, tzinfo=timezone.utc), "OVERNIGHT"),  # Mon 20:00
+        (datetime(2026, 12, 18, 3, 0, tzinfo=timezone.utc), "OVERNIGHT"),  # Thu 22:00
+        (datetime(2026, 12, 18, 8, 0, tzinfo=timezone.utc), "OVERNIGHT"),  # Fri 03:00
+        (datetime(2026, 12, 19, 1, 0, tzinfo=timezone.utc), "CLOSED"),  # Fri 20:00: no overnight into Saturday
+        (datetime(2026, 12, 19, 8, 0, tzinfo=timezone.utc), "CLOSED"),  # Sat 03:00
+        (datetime(2026, 12, 19, 15, 0, tzinfo=timezone.utc), "CLOSED"),  # Sat 10:00
+        (datetime(2026, 12, 20, 15, 0, tzinfo=timezone.utc), "CLOSED"),  # Sun 10:00
+    ],
+)
+def test_us_extended_session(moment: datetime, expected: str) -> None:
+    assert us_extended_session(moment) == expected

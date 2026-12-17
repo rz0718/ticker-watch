@@ -302,8 +302,31 @@ def add_command(
     except (ConfigNotFoundError, ValidationError) as exc:
         console.print(f"ticker-watch: {exc}")
         raise typer.Exit(1) from exc
+    overnight = _overnight_coverage([item.symbol for item in instruments if item.type == "us"])
     for item in instruments:
-        console.print(f"Added {item.symbol} ({item.type})", highlight=False)
+        note = _OVERNIGHT_NOTES.get(overnight.get(item.symbol, "skip"), "")
+        console.print(f"Added {item.symbol} ({item.type}){note}", highlight=False)
+
+
+# Kept short: the console wraps at 80 columns.
+_OVERNIGHT_NOTES = {
+    True: " · overnight: yes",
+    False: " · overnight: no, shows the post-market close",
+    None: " · overnight: unknown until the US overnight session",
+}
+
+
+def _overnight_coverage(symbols: list[str]) -> dict[str, bool | None]:
+    """Ask Yahoo whether it has overnight prices for the US symbols just added."""
+    if not symbols:
+        return {}
+    try:
+        from ticker_watch.yahoo_provider import overnight_coverage
+
+        return overnight_coverage(symbols)
+    except Exception:
+        # Offline or refused: the symbol is added all the same.
+        return {}
 
 
 @app.command("preset")

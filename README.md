@@ -25,7 +25,7 @@ ticker-watch watch           # live table
 XAU 3,675.54 ▲0.5% | GSPC 6,974.08 ▲1.2% | NVDA 126.02 ▲2.2% ovn | HSI 21,881 ▼0.3% | 0700.HK 340.40 ▼0.6% | BTC 44,707 ▲1.6%
 ```
 
-`ovn`, `pre` and `post` mark a US price from the overnight, pre-market or post-market session; its change is measured from the regular close. Yahoo carries overnight trades for some symbols only (NVDA, AAPL, SPY and QQQ had them when checked; SOXL, SOXS and SMH did not): the others show their last post-market price, tagged `post`, until pre-market opens. A trailing `?` after a price means that symbol has not been confirmed for a while although the rest of the cache is updating.
+`ovn`, `pre` and `post` mark a US price from the overnight, pre-market or post-market session; its change is measured from the regular close. Yahoo carries overnight trading for most large US stocks and ETFs but not all (SOXL and SOXS had none when checked): a symbol without it shows its post-market close, tagged `post`, until pre-market opens. `ticker-watch add` says which applies when you add a US symbol during the overnight session. A trailing `?` after a price means that symbol has not been confirmed for a while although the rest of the cache is updating.
 
 ## What Is Real-Time
 
@@ -33,7 +33,7 @@ XAU 3,675.54 ▲0.5% | GSPC 6,974.08 ▲1.2% | NVDA 126.02 ▲2.2% ovn | HSI 21,
 | --- | --- | --- |
 | Hong Kong stocks and indices | Tencent quote feed, polled every `refresh_seconds` | Live. Yahoo is 15 minutes behind for Hong Kong. |
 | Gold and silver spot (`XAUUSD`, `XAGUSD`), COMEX (`GC=F`, `SI=F`, `HG=F`, `CL=F`) | Tencent quote feed | Updates every few seconds. Yahoo has no spot gold and is 10 minutes behind on COMEX. |
-| US stocks, ETFs and indices | Tencent quote feed, plus Yahoo's streaming socket and a Yahoo poll outside regular hours | Regular session from the Tencent poll; pre-market, post-market and overnight prints from the stream. Outside the regular session the last pre- or post-market price is also polled once a minute, so a symbol the stream is silent on does not sit at the 16:00 close. |
+| US stocks, ETFs and indices | Regular session: Tencent quote feed, plus Yahoo's streaming socket. After hours: Yahoo's quote endpoint | Regular session from the Tencent poll and the stream. Outside it, each stock or ETF has one source, polled every 10s: the overnight price where Yahoo has one, otherwise the last pre- or post-market price. A symbol shows the same thing after a restart as before it. |
 | Crypto | Yahoo's streaming socket, plus a Yahoo poll every 30s | Tick by tick. |
 
 The newest price wins, judged by the timestamp the source put on it. If a source fails, the last known price stays on screen. A symbol the Tencent feed does not carry falls back to Yahoo automatically.
@@ -98,7 +98,7 @@ watchlist:
 ```
 
 - `provider: auto` uses the routing in the table above. `yahoo` uses only Yahoo (poll plus stream). `tencent` uses only the Tencent feed, which has no crypto.
-- Yahoo is never polled more often than every 30 seconds, whatever `refresh_seconds` says. The stream covers the gap.
+- Yahoo is never polled more often than every 30 seconds per symbol, whatever `refresh_seconds` says. The stream covers the gap. The after-hours lookup for US symbols is one request for all of them, every 10 seconds.
 - The daemon re-reads the config every cycle, so `add`, `remove`, `preset` and `config` take effect without a restart.
 
 A config written by 0.1 keeps working as it was (`provider: yahoo`, 60 seconds). To switch it to real-time:

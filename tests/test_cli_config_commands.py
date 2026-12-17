@@ -146,3 +146,44 @@ def test_config_command_rejects_unknown_provider(runner: CliRunner, isolated_pat
 
     assert result.exit_code == 1
     assert load_config().provider == "auto"
+
+
+def test_add_reports_whether_a_us_symbol_has_overnight_prices(runner: CliRunner, isolated_paths, monkeypatch) -> None:
+    from ticker_watch import yahoo_provider
+
+    asked: list[list[str]] = []
+
+    def coverage(symbols):
+        asked.append(list(symbols))
+        return {"NVDA": True, "SOXL": False, "AAPL": None}
+
+    monkeypatch.setattr(yahoo_provider, "overnight_coverage", coverage)
+    runner.invoke(app, ["init"])
+
+    result = runner.invoke(app, ["add", "nvda", "SOXL", "AAPL", "MSFT", "700"])
+
+    assert result.exit_code == 0
+    lines = result.output.splitlines()
+    assert "Added NVDA (us) · overnight: yes" in lines
+    assert "Added SOXL (us) · overnight: no, shows the post-market close" in lines
+    assert "Added AAPL (us) · overnight: unknown until the US overnight session" in lines
+    # No answer for MSFT, and a Hong Kong stock is never asked about.
+    assert "Added MSFT (us)" in lines
+    assert "Added 0700.HK (hk)" in lines
+    assert asked == [["NVDA", "SOXL", "AAPL", "MSFT"]]
+
+
+def test_add_still_works_when_the_overnight_check_fails(runner: CliRunner, isolated_paths, monkeypatch) -> None:
+    from ticker_watch import yahoo_provider
+
+    def offline(symbols):
+        raise OSError("network unreachable")
+
+    monkeypatch.setattr(yahoo_provider, "overnight_coverage", offline)
+    runner.invoke(app, ["init"])
+
+    result = runner.invoke(app, ["add", "GOOGL"])
+
+    assert result.exit_code == 0
+    assert "Added GOOGL (us)" in result.output.splitlines()
+    assert "GOOGL" in runner.invoke(app, ["list"]).output

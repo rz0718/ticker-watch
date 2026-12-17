@@ -6,14 +6,20 @@ from typing import Any, Callable, Iterable
 import yfinance as yf
 
 from ticker_watch.models import InstrumentConfig, Quote
-from ticker_watch.sessions import market_state, us_session
+from ticker_watch.sessions import market_state, us_extended_session, us_session
 from ticker_watch.symbols import SPOT_GOLD, SPOT_SILVER, default_name
 
 MAX_WORKERS = 8
 
-# Between 20:00 and 04:00 New York time, and at weekends, there is no pre- or
-# post-market trading, so the last print cannot change: look again only this often.
-EXTENDED_QUIET_RECHECK_SECONDS = 900.0
+# Yahoo's quote endpoint: every symbol in one request. With overnightPrice=true it
+# returns the overnight session's last trade (overnightMarket* fields) for the symbols
+# Yahoo carries overnight, in place of the post-market fields.
+_QUOTE_URL = "https://query1.finance.yahoo.com/v7/finance/quote"
+_QUOTE_TIMEOUT_SECONDS = 10
+
+# A pre- or post-market print cannot change once its session is over (overnight and at
+# weekends), so it is looked up again only this often.
+SETTLED_RECHECK_SECONDS = 900.0
 
 # Yahoo has no spot metals; the front-month COMEX contract is the closest stand-in.
 _YAHOO_SYMBOLS: dict[str, str] = {
@@ -36,16 +42,19 @@ def wants_extended_hours(item: InstrumentConfig, now: datetime) -> bool:
     return item.type == "us" and us_session(now) != "OPEN"
 
 
+_AFTER_HOURS_FIELDS = (("pre", "preMarket"), ("post", "postMarket"), ("overnight", "overnightMarket"))
+
+
 def extended_hours_fields(info: Any) -> dict[str, Any] | None:
-    """Yahoo's newest pre- or post-market print as Quote fields.
+    """Yahoo's newest pre-market, post-market or overnight print as Quote fields.
 
     None when there is none, or when the regular-session price is newer. The change
-    is measured from the regular close, as Yahoo and the stream's ticks do.
+    is measured from the regular close, as Yahoo shows it.
     """
     regular_price = _first_number(info, keys=("regularMarketPrice",))
     regular_time = _to_datetime(_get_value(info, "regularMarketTime"))
     best: dict[str, Any] | None = None
-    for session, prefix in (("pre", "preMarket"), ("post", "postMarket")):
+    for session, prefix in _AFTER_HOURS_FIELDS:
         price = _first_number(info, keys=(f"{prefix}Price",))
         stamp = _to_datetime(_get_value(info, f"{prefix}Time"))
         if price is None or price <= 0 or stamp is None:
@@ -72,8 +81,50 @@ def extended_hours_fields(info: Any) -> dict[str, Any] | None:
     return best
 
 
+def _quote_rows(symbols: list[str], *, overnight: bool) -> dict[str, dict]:
+    """One request to Yahoo's quote endpoint for all ``symbols``; rows keyed by symbol."""
+    from yfinance.data import YfData  # yfinance's own session: it carries the cookie and crumb
+
+    params = {"symbols": ",".join(symbols)}
+    if overnight:
+        params["overnightPrice"] = "true"
+    response = YfData().get(_QUOTE_URL, params=params, timeout=_QUOTE_TIMEOUT_SECONDS)
+    rows = response.json()["quoteResponse"]["result"]
+    return {row["symbol"]: row for row in rows if isinstance(row, dict) and row.get("symbol")}
+
+
+def _has_overnight(row: Any) -> bool:
+    return _first_number(row, keys=("overnightMarketPrice",)) is not None
+
+
+def overnight_coverage(symbols: Iterable[str]) -> dict[str, bool | None]:
+    """Whether Yahoo has an overnight price for each US symbol.
+
+    True when it returned one. False when it said the overnight session is on and
+    returned none. None when that cannot be told right now, because another
+    session is on. A symbol Yahoo did not answer for is left out.
+    """
+    wanted = {symbol: yahoo_symbol(symbol) for symbol in symbols}
+    if not wanted:
+        return {}
+    rows = _quote_rows(list(wanted.values()), overnight=True)
+    coverage: dict[str, bool | None] = {}
+    for symbol, asked in wanted.items():
+        row = rows.get(asked)
+        if row is None:
+            continue
+        if _has_overnight(row):
+            coverage[symbol] = True
+        else:
+            coverage[symbol] = False if row.get("marketState") == "OVERNIGHT" else None
+    return coverage
+
+
 class YahooProvider:
     source = "yfinance"
+
+    def __init__(self) -> None:
+        self._after_hours: YahooExtendedHours | None = None
 
     def fetch_quotes(self, instruments: Iterable[InstrumentConfig]) -> list[Quote]:
         items = list(instruments)
@@ -81,6 +132,13 @@ class YahooProvider:
             return []
 
         now = _utcnow()
+        # Outside the regular session, US symbols also get their pre-market,
+        # post-market or overnight price: one more request for all of them.
+        late: dict[str, Quote] = {}
+        if any(wants_extended_hours(item, now) for item in items):
+            if self._after_hours is None:
+                self._after_hours = YahooExtendedHours()
+            late = {quote.symbol: quote for quote in self._after_hours.fetch_quotes(items)}
         symbols = " ".join(yahoo_symbol(item.symbol) for item in items)
         try:
             tickers = yf.Tickers(symbols)
@@ -97,10 +155,7 @@ class YahooProvider:
                 quote = self._normalize(item, ticker, now)
             except Exception as exc:
                 return _error_quote(item, str(exc) or exc.__class__.__name__, now)
-            if wants_extended_hours(item, now):
-                # One more request per US symbol, only outside the regular session.
-                quote = _with_extended_hours(quote, _safe_attr(ticker, "info"), now)
-            return quote
+            return _with_extended_hours(quote, late.get(item.symbol))
 
         # Each symbol is its own HTTP round trip, so fetch them side by side.
         return _parallel_map(fetch_one, items)
@@ -170,47 +225,47 @@ class YahooProvider:
 
 
 class YahooExtendedHours:
-    """US pre- and post-market prices, for symbols whose regular session comes from another source.
+    """The one source for US prices outside the regular session.
 
-    Returns a quote only where Yahoo has a print newer than the regular session's,
-    and asks nothing during regular hours. A symbol that fails is left out: the
-    other source's price stands.
+    For each symbol it returns Yahoo's newest print after the regular close: the
+    overnight price where Yahoo carries the symbol overnight, otherwise the last
+    pre- or post-market price. Yahoo decides that per symbol on every lookup, so
+    nothing here guesses or remembers which symbols trade overnight.
+
+    It asks nothing during regular hours, and leaves out a symbol it has nothing
+    newer for: the regular-session source's price stands.
     """
 
     source = YahooProvider.source
 
     def __init__(self) -> None:
-        # When each symbol was last answered while no extended session was running.
-        self._settled: dict[str, datetime] = {}
+        # Rows fetched while no pre/post session was running, and when.
+        self._settled: dict[str, tuple[datetime, dict]] = {}
 
     def fetch_quotes(self, instruments: Iterable[InstrumentConfig]) -> list[Quote]:
         now = _utcnow()
-        quiet = us_session(now) == "CLOSED"
-        if not quiet:
+        session = us_extended_session(now)
+        items = [item for item in instruments if item.type == "us"]
+        if session == "OPEN" or not items:
             self._settled.clear()
-        items = [
-            item
-            for item in instruments
-            if wants_extended_hours(item, now) and not self._is_settled(item.symbol, now)
-        ]
-        if not items:
             return []
 
-        def fetch_one(item: InstrumentConfig) -> Quote | None:
-            try:
-                info = yf.Ticker(yahoo_symbol(item.symbol)).info or {}
-                fields = extended_hours_fields(info)
-                if quiet:
-                    # Answered, with or without a print. A failure is retried next time.
-                    self._settled[item.symbol] = now
-                if fields is None:
-                    return None
-                return Quote(
+        asked = {item.symbol: yahoo_symbol(item.symbol) for item in items}
+        rows = self._rows(list(asked.values()), session, now)
+
+        quotes: list[Quote] = []
+        for item in items:
+            row = rows.get(asked[item.symbol])
+            fields = extended_hours_fields(row) if row else None
+            if fields is None:
+                continue
+            quotes.append(
+                Quote(
                     symbol=item.symbol,
                     # The engine keeps the name the regular-session source gave.
                     name=item.name or item.symbol,
                     type=item.type,
-                    currency=_first_text(info, keys=("currency",)),
+                    currency=_first_text(row, keys=("currency",)),
                     market_state=market_state(
                         item.symbol,
                         item.type,
@@ -222,28 +277,65 @@ class YahooExtendedHours:
                     source=self.source,
                     **fields,
                 )
-            except Exception:
-                return None
+            )
+        return quotes
 
-        return [quote for quote in _parallel_map(fetch_one, items) if quote is not None]
+    def _rows(self, symbols: list[str], session: str, now: datetime) -> dict[str, dict]:
+        if session in ("PRE", "POST"):
+            # A pre/post session is running: its prints move, ask every time.
+            self._settled.clear()
+            return self._plain_rows(symbols)
+
+        rows: dict[str, dict] = {}
+        if session == "OVERNIGHT":
+            try:
+                night = _quote_rows(symbols, overnight=True)
+            except Exception:
+                night = {}
+            rows = {symbol: row for symbol, row in night.items() if _has_overnight(row)}
+
+        # No overnight price (or the weekend): the last pre/post print stands, and it
+        # cannot change until the next session, so it is only rechecked now and then.
+        stale = [
+            symbol for symbol in symbols if symbol not in rows and not self._is_settled(symbol, now)
+        ]
+        if stale:
+            for symbol, row in self._plain_rows(stale).items():
+                self._settled[symbol] = (now, row)
+        for symbol in symbols:
+            if symbol not in rows and symbol in self._settled:
+                rows[symbol] = self._settled[symbol][1]
+        return rows
+
+    def _plain_rows(self, symbols: list[str]) -> dict[str, dict]:
+        try:
+            return _quote_rows(symbols, overnight=False)
+        except Exception:
+            pass
+
+        # The quote endpoint is unavailable: ask symbol by symbol (pre/post only).
+        def fetch_one(symbol: str) -> tuple[str, dict | None]:
+            try:
+                return symbol, dict(yf.Ticker(symbol).info or {})
+            except Exception:
+                return symbol, None
+
+        return {symbol: row for symbol, row in _parallel_map(fetch_one, symbols) if row}
 
     def _is_settled(self, symbol: str, now: datetime) -> bool:
-        checked = self._settled.get(symbol)
-        if checked is None:
+        held = self._settled.get(symbol)
+        if held is None:
             return False
-        return 0 <= (now - checked).total_seconds() < EXTENDED_QUIET_RECHECK_SECONDS
+        return 0 <= (now - held[0]).total_seconds() < SETTLED_RECHECK_SECONDS
 
 
-def _with_extended_hours(quote: Quote, info: Any, now: datetime) -> Quote:
-    fields = extended_hours_fields(info or {})
-    if fields is None:
+def _with_extended_hours(quote: Quote, late: Quote | None) -> Quote:
+    if late is None or late.quote_time is None:
         return quote
-    if quote.quote_time is not None and fields["quote_time"] <= quote.quote_time:
+    if quote.quote_time is not None and late.quote_time <= quote.quote_time:
         return quote
-    state = market_state(
-        quote.symbol, quote.type, now=now, quote_time=fields["quote_time"], session=fields["session"]
-    )
-    return quote.model_copy(update={**fields, "market_state": state})
+    fields = ("price", "previous_close", "change", "change_percent", "session", "quote_time", "market_state")
+    return quote.model_copy(update={name: getattr(late, name) for name in fields})
 
 
 def _parallel_map(function: Callable[[Any], Any], items: list[Any]) -> list[Any]:
