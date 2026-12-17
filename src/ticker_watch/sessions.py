@@ -38,6 +38,22 @@ def us_session(moment: datetime) -> str:
     return "CLOSED"
 
 
+def us_extended_session(moment: datetime) -> str:
+    """Like us_session, but tells the overnight session (20:00 to 04:00, Sunday night to
+    Friday morning) from the weekend: ``PRE``, ``OPEN``, ``POST``, ``OVERNIGHT`` or ``CLOSED``."""
+    state = us_session(moment)
+    if state != "CLOSED" or NEW_YORK is None:
+        return state
+    local = _aware(moment).astimezone(NEW_YORK)
+    day, clock = local.weekday(), local.time()
+    if clock >= time(20, 0):
+        # Monday to Thursday evenings, and Sunday evening (weekday 6).
+        return "OVERNIGHT" if day in (0, 1, 2, 3, 6) else "CLOSED"
+    if clock < time(4, 0):
+        return "OVERNIGHT" if day <= 4 else "CLOSED"
+    return "CLOSED"
+
+
 def hk_session(moment: datetime) -> str:
     """``OPEN``, ``LUNCH`` or ``CLOSED`` for the Hong Kong exchange (holidays ignored)."""
     if HONG_KONG is None:

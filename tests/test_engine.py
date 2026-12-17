@@ -374,7 +374,11 @@ def test_slow_source_does_not_hold_back_the_others(clock) -> None:
 SOXL = item("SOXL", "us")
 
 
-def test_post_market_print_replaces_the_regular_close(clock) -> None:
+def tick(symbol: str, price: float, moment: datetime, market_hours: int) -> dict:
+    return {"id": symbol, "price": price, "time": str(int(moment.timestamp() * 1000)), "market_hours": market_hours}
+
+
+def test_after_hours_print_replaces_the_regular_close(clock) -> None:
     tencent = FakeProvider("tencent", {"SOXL": 35.96, "NVDA": 123.28, "0700.HK": 340.0, "^HSI": 21867.0})
     extended = FakeExtended()
     extended.prints["SOXL"] = (36.65, "post", T0 + timedelta(hours=4))
@@ -388,7 +392,7 @@ def test_post_market_print_replaces_the_regular_close(clock) -> None:
     # Nothing newer for NVDA, so the regular close stands.
     assert (quotes["NVDA"].price, quotes["NVDA"].session, quotes["NVDA"].source) == (123.28, None, "tencent")
     assert engine.source == "tencent+yfinance"
-    assert "yfinance-prepost[SOXL NVDA]@60s" in engine.describe()
+    assert "yfinance-afterhours[SOXL NVDA]@10s" in engine.describe()
 
     # The close keeps arriving every cycle and must not push the newer print out.
     clock.now += 5
@@ -397,7 +401,7 @@ def test_post_market_print_replaces_the_regular_close(clock) -> None:
     assert len(tencent.calls) == 2
 
 
-def test_extended_hours_poll_is_throttled(clock) -> None:
+def test_after_hours_poll_runs_every_ten_seconds(clock) -> None:
     tencent = FakeProvider("tencent", {"SOXL": 35.96})
     extended = FakeExtended()
     engine = build(config(SOXL, refresh=5), tencent, FakeProvider("yfinance"), extended=extended)
@@ -407,32 +411,47 @@ def test_extended_hours_poll_is_throttled(clock) -> None:
         clock.now += 5
 
     assert len(tencent.calls) == 13
-    # 65 seconds at one poll per 60.
-    assert len(extended.calls) == 2
+    # 65 seconds at one poll per 10.
+    assert len(extended.calls) == 7
 
 
-def test_overnight_tick_beats_the_post_market_print(clock) -> None:
-    tencent = FakeProvider("tencent", {"NVDA": 123.28})
+def test_after_hours_the_poll_is_the_only_source_for_us_symbols(clock) -> None:
+    tencent = FakeProvider("tencent", {"NVDA": 123.28, "SOXL": 35.96})
     extended = FakeExtended()
-    extended.prints["NVDA"] = (124.78, "post", T0 + timedelta(hours=4))
+    extended.prints["NVDA"] = (125.8, "overnight", T0 + timedelta(hours=6))
+    extended.prints["SOXL"] = (36.65, "post", T0 + timedelta(hours=4))
     streams: list[FakeStream] = []
-    engine = build(config(NVDA), tencent, FakeProvider("yfinance"), streams, extended=extended)
-    overnight = T0 + timedelta(hours=6)
-    streams[0].pending = [
-        {"id": "NVDA", "price": 125.67, "time": str(int(overnight.timestamp() * 1000)), "market_hours": 4}
-    ]
+    engine = build(config(NVDA, SOXL, BTC), tencent, FakeProvider("yfinance", {"BTC-USD": 44700.0}), streams, extended=extended)
+    later = T0 + timedelta(hours=7)
 
+    # The stream sends overnight ticks for both, newer than anything the poll has.
+    streams[0].pending = [tick("NVDA", 126.4, later, 4), tick("SOXL", 37.2, later, 4), tick("BTC-USD", 45000.0, later, 1)]
+    quotes = by_symbol(engine.refresh(wait=5))
+
+    # They are not used: each symbol keeps showing what the poll says, with one tag.
+    assert (quotes["NVDA"].price, quotes["NVDA"].session, quotes["NVDA"].source) == (125.8, "overnight", "yfinance")
+    assert (quotes["SOXL"].price, quotes["SOXL"].session, quotes["SOXL"].source) == (36.65, "post", "yfinance")
+    # Crypto still streams.
+    assert (quotes["BTC-USD"].price, quotes["BTC-USD"].source) == (45000.0, "yahoo-stream")
+
+    # Pre- and post-market ticks are left to the poll too.
+    streams[0].pending = [tick("NVDA", 127.0, later + timedelta(minutes=1), 2)]
+    clock.now += 5
+    assert by_symbol(engine.refresh(wait=5))["NVDA"].price == 125.8
+
+
+def test_regular_session_ticks_still_stream_for_us_symbols(clock) -> None:
+    tencent = FakeProvider("tencent", {"NVDA": 123.28})
+    streams: list[FakeStream] = []
+    engine = build(config(NVDA), tencent, FakeProvider("yfinance"), streams, extended=FakeExtended())
+
+    streams[0].pending = [tick("NVDA", 123.9, T0 + timedelta(minutes=1), 1)]
     quote = by_symbol(engine.refresh(wait=5))["NVDA"]
-    assert (quote.price, quote.session, quote.source) == (125.67, "overnight", "yahoo-stream")
 
-    # The older post-market print comes round again and is ignored.
-    clock.now += 60
-    quote = by_symbol(engine.refresh(wait=5))["NVDA"]
-    assert (quote.price, quote.session) == (125.67, "overnight")
-    assert len(extended.calls) == 2
+    assert (quote.price, quote.session, quote.source) == (123.9, None, "yahoo-stream")
 
 
-def test_extended_hours_poll_only_runs_in_auto_mode(clock) -> None:
+def test_after_hours_poll_only_runs_in_auto_mode(clock) -> None:
     extended = FakeExtended()
     tencent = FakeProvider("tencent", {"SOXL": 35.96, "0700.HK": 340.0})
     yahoo = FakeProvider("yfinance", {"SOXL": 35.96, "0700.HK": 340.0})
@@ -440,9 +459,21 @@ def test_extended_hours_poll_only_runs_in_auto_mode(clock) -> None:
     for provider in ("tencent", "yahoo"):
         engine = build(config(SOXL, TENCENT, provider=provider), tencent, yahoo, extended=extended)
         engine.refresh(wait=5)
-        assert "prepost" not in engine.describe()
+        assert "afterhours" not in engine.describe()
 
     # And not when the watchlist has no US stock.
     engine = build(config(TENCENT, HSI), tencent, yahoo, extended=extended)
     engine.refresh(wait=5)
     assert extended.calls == []
+
+
+def test_yahoo_only_mode_keeps_after_hours_stream_ticks(clock) -> None:
+    # One provider there, so its stream and its poll are the same source.
+    yahoo = FakeProvider("yfinance", {"NVDA": 123.28})
+    streams: list[FakeStream] = []
+    engine = build(config(NVDA, provider="yahoo"), FakeProvider("tencent"), yahoo, streams, extended=FakeExtended())
+
+    streams[0].pending = [tick("NVDA", 126.4, T0 + timedelta(hours=7), 4)]
+    quote = by_symbol(engine.refresh(wait=5))["NVDA"]
+
+    assert (quote.price, quote.session) == (126.4, "overnight")

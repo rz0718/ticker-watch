@@ -194,10 +194,14 @@ def test_provider_prefers_official_previous_close_over_fast_info(monkeypatch) ->
     assert round(quote.change_percent, 2) == 1.53
 
 
-# Figures Yahoo returned for SOXL on 2026-12-16, a Wednesday (times are epoch seconds, ET shown).
+# Rows Yahoo's quote endpoint returned on the night of 2026-12-16, a Wednesday
+# (times are epoch seconds; ET shown).
 CLOSE_TIME = 1797454800  # 16:00
 POST_TIME = 1797469197  # 19:59:57
-SOXL_AFTER_HOURS = {
+NIGHT_TIME = 1797480919  # 23:15:19
+SOXL_PLAIN = {
+    "symbol": "SOXL",
+    "marketState": "POSTPOST",
     "regularMarketPrice": 35.96,
     "regularMarketTime": CLOSE_TIME,
     "regularMarketPreviousClose": 30.14,
@@ -207,17 +211,74 @@ SOXL_AFTER_HOURS = {
     "postMarketChangePercent": 1.9279816,
     "currency": "USD",
 }
-OVERNIGHT = datetime(2026, 12, 17, 3, 53, tzinfo=timezone.utc)  # Wed 22:53 ET
-REGULAR_HOURS = datetime(2026, 12, 16, 18, 0, tzinfo=timezone.utc)  # Wed 13:00 ET
+NVDA_PLAIN = {
+    "symbol": "NVDA",
+    "marketState": "POSTPOST",
+    "regularMarketPrice": 123.28,
+    "regularMarketTime": CLOSE_TIME,
+    "postMarketPrice": 124.7804,
+    "postMarketTime": POST_TIME,
+    "postMarketChangePercent": 1.2170703,
+    "currency": "USD",
+}
+# With overnightPrice=true the post-market fields give way to the overnight ones,
+# and a symbol Yahoo does not carry overnight gets neither.
+NVDA_NIGHT = {
+    "symbol": "NVDA",
+    "marketState": "OVERNIGHT",
+    "regularMarketPrice": 123.28,
+    "regularMarketTime": CLOSE_TIME,
+    "overnightMarketPrice": 125.8,
+    "overnightMarketTime": NIGHT_TIME,
+    "overnightMarketChange": 2.5200043,
+    "overnightMarketChangePercent": 2.0441306,
+    "currency": "USD",
+}
+SOXL_NIGHT = {
+    "symbol": "SOXL",
+    "marketState": "OVERNIGHT",
+    "regularMarketPrice": 35.96,
+    "regularMarketTime": CLOSE_TIME,
+    "currency": "USD",
+}
+
+POST_MARKET = datetime(2026, 12, 16, 22, 0, tzinfo=timezone.utc)  # Wed 17:00 ET
+OVERNIGHT = datetime(2026, 12, 17, 4, 16, tzinfo=timezone.utc)  # Wed 23:16 ET
+PRE_MARKET = datetime(2026, 12, 17, 9, 30, tzinfo=timezone.utc)  # Thu 04:30 ET
+REGULAR_HOURS = datetime(2026, 12, 17, 18, 0, tzinfo=timezone.utc)  # Thu 13:00 ET
+SATURDAY = datetime(2026, 12, 19, 15, 0, tzinfo=timezone.utc)  # Sat 10:00 ET
 SOXL = InstrumentConfig(symbol="SOXL", type="us", name="SOXL")
+NVDA = InstrumentConfig(symbol="NVDA", type="us", name="NVDA")
+
+
+class Yahoo:
+    """Stands in for the quote endpoint and records what was asked."""
+
+    def __init__(self, monkeypatch, plain: dict | None = None, night: dict | None = None) -> None:
+        self.plain = {"SOXL": SOXL_PLAIN, "NVDA": NVDA_PLAIN} if plain is None else plain
+        self.night = {"SOXL": SOXL_NIGHT, "NVDA": NVDA_NIGHT} if night is None else night
+        self.fail: set[bool] = set()
+        self.asked: list[tuple[str, tuple[str, ...]]] = []
+        monkeypatch.setattr(yahoo_provider, "_quote_rows", self.rows)
+
+    def rows(self, symbols: list[str], *, overnight: bool) -> dict:
+        self.asked.append(("night" if overnight else "plain", tuple(symbols)))
+        if overnight in self.fail:
+            raise RuntimeError("429 Too Many Requests")
+        source = self.night if overnight else self.plain
+        return {symbol: source[symbol] for symbol in symbols if symbol in source}
 
 
 def at(monkeypatch, moment: datetime) -> None:
     monkeypatch.setattr(yahoo_provider, "_utcnow", lambda: moment)
 
 
-def test_extended_hours_takes_the_post_market_print() -> None:
-    fields = yahoo_provider.extended_hours_fields(SOXL_AFTER_HOURS)
+def shown(quotes) -> dict[str, tuple]:
+    return {quote.symbol: (quote.price, quote.session) for quote in quotes}
+
+
+def test_after_hours_takes_the_post_market_print() -> None:
+    fields = yahoo_provider.extended_hours_fields(SOXL_PLAIN)
 
     assert fields is not None
     assert fields["price"] == 36.6533
@@ -228,88 +289,147 @@ def test_extended_hours_takes_the_post_market_print() -> None:
     assert round(fields["change_percent"], 2) == 1.93
 
 
-def test_extended_hours_takes_whichever_of_pre_and_post_is_newer() -> None:
-    next_morning = {
-        **SOXL_AFTER_HOURS,
-        "preMarketPrice": 37.1,
-        "preMarketTime": POST_TIME + 9 * 3600,
-    }
+def test_after_hours_takes_the_overnight_price_when_there_is_one() -> None:
+    fields = yahoo_provider.extended_hours_fields({**NVDA_PLAIN, **NVDA_NIGHT})
+
+    assert fields is not None
+    assert (fields["price"], fields["session"]) == (125.8, "overnight")
+    assert fields["quote_time"] == datetime.fromtimestamp(NIGHT_TIME, tz=timezone.utc)
+    assert fields["previous_close"] == 123.28
+    assert round(fields["change_percent"], 2) == 2.04
+
+
+def test_after_hours_takes_whichever_print_is_newest() -> None:
+    next_morning = {**NVDA_PLAIN, **NVDA_NIGHT, "preMarketPrice": 126.4, "preMarketTime": NIGHT_TIME + 6 * 3600}
 
     fields = yahoo_provider.extended_hours_fields(next_morning)
 
     assert fields is not None
-    assert (fields["price"], fields["session"]) == (37.1, "pre")
+    assert (fields["price"], fields["session"]) == (126.4, "pre")
     # Yahoo sent no change for it here, so it is worked out from the regular close.
-    assert round(fields["change"], 2) == 1.14
-    assert round(fields["change_percent"], 2) == 3.17
+    assert round(fields["change"], 2) == 3.12
+    assert round(fields["change_percent"], 2) == 2.53
 
 
-def test_extended_hours_is_ignored_when_the_regular_session_is_newer() -> None:
-    # The morning after: yesterday's post-market print is still in the payload.
-    reopened = {**SOXL_AFTER_HOURS, "regularMarketPrice": 37.4, "regularMarketTime": POST_TIME + 50_000}
+def test_after_hours_is_ignored_when_the_regular_session_is_newer() -> None:
+    # The next afternoon: last night's prints are still in the payload.
+    reopened = {**NVDA_PLAIN, **NVDA_NIGHT, "regularMarketPrice": 127.0, "regularMarketTime": NIGHT_TIME + 50_000}
 
     assert yahoo_provider.extended_hours_fields(reopened) is None
 
 
-def test_extended_hours_needs_a_price_and_a_time() -> None:
+def test_after_hours_needs_a_price_and_a_time() -> None:
     regular_only = {"regularMarketPrice": 35.96, "regularMarketTime": CLOSE_TIME}
     assert yahoo_provider.extended_hours_fields(regular_only) is None
     assert yahoo_provider.extended_hours_fields({**regular_only, "postMarketPrice": 36.65}) is None
-    assert yahoo_provider.extended_hours_fields({**regular_only, "postMarketTime": POST_TIME}) is None
-    assert yahoo_provider.extended_hours_fields({**SOXL_AFTER_HOURS, "postMarketPrice": 0}) is None
+    assert yahoo_provider.extended_hours_fields({**regular_only, "overnightMarketTime": NIGHT_TIME}) is None
+    assert yahoo_provider.extended_hours_fields({**SOXL_PLAIN, "postMarketPrice": 0}) is None
     assert yahoo_provider.extended_hours_fields({}) is None
     assert yahoo_provider.extended_hours_fields(None) is None
 
 
-def test_extended_hours_poll_returns_the_post_market_quote(monkeypatch) -> None:
+def test_overnight_session_shows_the_overnight_price_or_else_the_post_market_close(monkeypatch) -> None:
+    yahoo = Yahoo(monkeypatch)
     at(monkeypatch, OVERNIGHT)
-    asked: list[str] = []
-
-    def ticker(symbol: str) -> FakeTicker:
-        asked.append(symbol)
-        return FakeTicker({}, SOXL_AFTER_HOURS)
-
-    monkeypatch.setattr(yahoo_provider.yf, "Ticker", ticker)
 
     quotes = yahoo_provider.YahooExtendedHours().fetch_quotes(
-        [SOXL, InstrumentConfig(symbol="^GSPC", type="index"), InstrumentConfig(symbol="0700.HK", type="hk")]
+        [NVDA, SOXL, InstrumentConfig(symbol="^GSPC", type="index"), InstrumentConfig(symbol="0700.HK", type="hk")]
     )
 
-    # Only US stocks and ETFs have extended hours.
-    assert asked == ["SOXL"]
-    assert len(quotes) == 1
-    quote = quotes[0]
-    assert (quote.symbol, quote.price, quote.session, quote.source) == ("SOXL", 36.6533, "post", "yfinance")
-    assert quote.quote_time == datetime.fromtimestamp(POST_TIME, tz=timezone.utc)
-    assert quote.market_state == "CLOSED"
-    assert quote.error is None
+    # NVDA trades overnight on Yahoo; SOXL does not, so its post-market close stands.
+    assert shown(quotes) == {"NVDA": (125.8, "overnight"), "SOXL": (36.6533, "post")}
+    by_symbol = {quote.symbol: quote for quote in quotes}
+    assert by_symbol["NVDA"].market_state == "OVERNIGHT"
+    assert by_symbol["SOXL"].market_state == "CLOSED"
+    assert by_symbol["SOXL"].quote_time == datetime.fromtimestamp(POST_TIME, tz=timezone.utc)
+    assert {quote.source for quote in quotes} == {"yfinance"}
+    # One request for every US symbol, then one more for those without an overnight price.
+    assert yahoo.asked == [("night", ("NVDA", "SOXL")), ("plain", ("SOXL",))]
 
 
-def test_extended_hours_poll_asks_nothing_during_the_regular_session(monkeypatch) -> None:
+def test_a_symbol_shows_the_same_thing_on_every_poll_and_after_a_restart(monkeypatch) -> None:
+    Yahoo(monkeypatch)
+    provider = yahoo_provider.YahooExtendedHours()
+
+    seen = []
+    for minute in range(4):
+        at(monkeypatch, OVERNIGHT + timedelta(minutes=minute))
+        seen.append(shown(provider.fetch_quotes([NVDA, SOXL])))
+    # A restart is a new provider with nothing remembered.
+    seen.append(shown(yahoo_provider.YahooExtendedHours().fetch_quotes([NVDA, SOXL])))
+
+    assert seen == [{"NVDA": (125.8, "overnight"), "SOXL": (36.6533, "post")}] * 5
+
+
+def test_post_market_close_is_only_rechecked_now_and_then_overnight(monkeypatch) -> None:
+    yahoo = Yahoo(monkeypatch)
+    provider = yahoo_provider.YahooExtendedHours()
+
+    for seconds in (0, 10, 20, 30):
+        at(monkeypatch, OVERNIGHT + timedelta(seconds=seconds))
+        assert shown(provider.fetch_quotes([NVDA, SOXL]))["SOXL"] == (36.6533, "post")
+
+    # The overnight price is asked for every time; SOXL's close cannot change, so once.
+    assert yahoo.asked == [("night", ("NVDA", "SOXL")), ("plain", ("SOXL",))] + [("night", ("NVDA", "SOXL"))] * 3
+
+    yahoo.asked.clear()
+    at(monkeypatch, OVERNIGHT + timedelta(minutes=16))
+    provider.fetch_quotes([NVDA, SOXL])
+    assert yahoo.asked == [("night", ("NVDA", "SOXL")), ("plain", ("SOXL",))]
+
+
+def test_pre_and_post_market_are_asked_every_time(monkeypatch) -> None:
+    yahoo = Yahoo(monkeypatch)
+    provider = yahoo_provider.YahooExtendedHours()
+
+    for minute in range(3):
+        at(monkeypatch, POST_MARKET + timedelta(minutes=minute))
+        assert shown(provider.fetch_quotes([NVDA, SOXL])) == {"NVDA": (124.7804, "post"), "SOXL": (36.6533, "post")}
+    assert yahoo.asked == [("plain", ("NVDA", "SOXL"))] * 3
+
+    # Pre-market the next morning: nothing held over from the night is reused.
+    at(monkeypatch, OVERNIGHT)
+    provider.fetch_quotes([NVDA, SOXL])
+    yahoo.asked.clear()
+    for minute in range(2):
+        at(monkeypatch, PRE_MARKET + timedelta(minutes=minute))
+        provider.fetch_quotes([NVDA, SOXL])
+    assert yahoo.asked == [("plain", ("NVDA", "SOXL"))] * 2
+
+
+def test_nothing_is_asked_during_the_regular_session(monkeypatch) -> None:
+    yahoo = Yahoo(monkeypatch)
     at(monkeypatch, REGULAR_HOURS)
 
-    def ticker(symbol: str) -> FakeTicker:
-        raise AssertionError("no request expected while the market is open")
-
-    monkeypatch.setattr(yahoo_provider.yf, "Ticker", ticker)
-
-    assert yahoo_provider.YahooExtendedHours().fetch_quotes([SOXL]) == []
+    assert yahoo_provider.YahooExtendedHours().fetch_quotes([NVDA, SOXL]) == []
+    assert yahoo.asked == []
 
 
-def test_extended_hours_poll_leaves_out_symbols_it_cannot_improve(monkeypatch) -> None:
+def test_weekend_shows_the_last_print_without_asking_for_overnight_prices(monkeypatch) -> None:
+    yahoo = Yahoo(monkeypatch)
+    provider = yahoo_provider.YahooExtendedHours()
+
+    for minute in range(3):
+        at(monkeypatch, SATURDAY + timedelta(minutes=minute))
+        assert shown(provider.fetch_quotes([NVDA, SOXL])) == {"NVDA": (124.7804, "post"), "SOXL": (36.6533, "post")}
+
+    assert yahoo.asked == [("plain", ("NVDA", "SOXL"))]
+
+
+def test_a_failed_overnight_lookup_falls_back_to_the_post_market_close(monkeypatch) -> None:
+    yahoo = Yahoo(monkeypatch)
+    yahoo.fail = {True}
     at(monkeypatch, OVERNIGHT)
 
-    class Broken:
-        @property
-        def info(self) -> dict:
-            raise RuntimeError("429 Too Many Requests")
+    quotes = yahoo_provider.YahooExtendedHours().fetch_quotes([NVDA, SOXL])
 
-    tickers = {
-        "SOXL": FakeTicker({}, SOXL_AFTER_HOURS),
-        "NVDA": Broken(),
-        "AAPL": FakeTicker({}, {"regularMarketPrice": 326.57, "regularMarketTime": CLOSE_TIME}),
-    }
-    monkeypatch.setattr(yahoo_provider.yf, "Ticker", lambda symbol: tickers[symbol])
+    assert shown(quotes) == {"NVDA": (124.7804, "post"), "SOXL": (36.6533, "post")}
+
+
+def test_symbols_yahoo_does_not_answer_for_are_left_out(monkeypatch) -> None:
+    regular_only = {"symbol": "AAPL", "regularMarketPrice": 326.57, "regularMarketTime": CLOSE_TIME}
+    Yahoo(monkeypatch, plain={"SOXL": SOXL_PLAIN, "AAPL": regular_only}, night={})
+    at(monkeypatch, OVERNIGHT)
 
     quotes = yahoo_provider.YahooExtendedHours().fetch_quotes(
         [InstrumentConfig(symbol=symbol, type="us") for symbol in ("NVDA", "SOXL", "AAPL")]
@@ -319,107 +439,88 @@ def test_extended_hours_poll_leaves_out_symbols_it_cannot_improve(monkeypatch) -
     assert [quote.symbol for quote in quotes] == ["SOXL"]
 
 
-def yahoo_only(monkeypatch, moment: datetime, info: dict) -> tuple[FakeTicker, object]:
+def test_quote_endpoint_down_falls_back_to_a_lookup_per_symbol(monkeypatch) -> None:
+    yahoo = Yahoo(monkeypatch)
+    yahoo.fail = {True, False}
+    at(monkeypatch, POST_MARKET)
+    asked: list[str] = []
+
+    class Broken:
+        @property
+        def info(self) -> dict:
+            raise RuntimeError("no data")
+
+    def ticker(symbol: str):
+        asked.append(symbol)
+        return FakeTicker({}, SOXL_PLAIN) if symbol == "SOXL" else Broken()
+
+    monkeypatch.setattr(yahoo_provider.yf, "Ticker", ticker)
+
+    quotes = yahoo_provider.YahooExtendedHours().fetch_quotes([NVDA, SOXL])
+
+    assert sorted(asked) == ["NVDA", "SOXL"]
+    assert shown(quotes) == {"SOXL": (36.6533, "post")}
+
+
+def test_overnight_coverage_is_yes_no_or_unknown(monkeypatch) -> None:
+    Yahoo(monkeypatch)
+    # A symbol Yahoo does not know is left out rather than guessed at.
+    assert yahoo_provider.overnight_coverage(["NVDA", "SOXL", "NOSUCH"]) == {"NVDA": True, "SOXL": False}
+
+    # Outside the overnight session Yahoo sends no overnight fields for anything.
+    Yahoo(monkeypatch, night={"NVDA": NVDA_PLAIN, "SOXL": SOXL_PLAIN})
+    assert yahoo_provider.overnight_coverage(["NVDA", "SOXL"]) == {"NVDA": None, "SOXL": None}
+    assert yahoo_provider.overnight_coverage([]) == {}
+
+
+def yahoo_only(monkeypatch, moment: datetime, item: InstrumentConfig, price: float, previous: float):
     at(monkeypatch, moment)
     ticker = FakeTicker(
-        {"last_price": 35.96, "previous_close": 30.14, "currency": "USD"},
-        info,
-        {"regularMarketPrice": 35.96, "previousClose": 30.14, "regularMarketTime": CLOSE_TIME},
+        {"last_price": price, "previous_close": previous, "currency": "USD"},
+        {},
+        {"regularMarketPrice": price, "previousClose": previous, "regularMarketTime": CLOSE_TIME},
     )
 
     class Tickers:
         def __init__(self, symbols: str) -> None:
-            self.tickers = {"SOXL": ticker}
+            self.tickers = {item.symbol: ticker}
 
     monkeypatch.setattr(yahoo_provider.yf, "Tickers", Tickers)
-    return ticker, YahooProvider().fetch_quotes([SOXL])[0]
+    return ticker, YahooProvider().fetch_quotes([item])[0]
 
 
-def test_yahoo_only_mode_shows_the_post_market_price_after_hours(monkeypatch) -> None:
-    _, quote = yahoo_only(monkeypatch, OVERNIGHT, SOXL_AFTER_HOURS)
+def test_yahoo_only_mode_shows_the_overnight_price(monkeypatch) -> None:
+    Yahoo(monkeypatch)
+    ticker, quote = yahoo_only(monkeypatch, OVERNIGHT, NVDA, 123.28, 119.22)
 
-    assert (quote.price, quote.session) == (36.6533, "post")
-    assert quote.previous_close == 35.96
-    assert round(quote.change_percent, 2) == 1.93
-    assert quote.quote_time == datetime.fromtimestamp(POST_TIME, tz=timezone.utc)
+    assert (quote.price, quote.session, quote.market_state) == (125.8, "overnight", "OVERNIGHT")
+    assert quote.previous_close == 123.28
+    assert round(quote.change_percent, 2) == 2.04
     assert quote.currency == "USD"
+    # From the one request for all symbols, not a lookup per symbol.
+    assert ticker.info_reads == 0
+
+
+def test_yahoo_only_mode_shows_the_post_market_close_without_overnight_trading(monkeypatch) -> None:
+    Yahoo(monkeypatch)
+    _, quote = yahoo_only(monkeypatch, OVERNIGHT, SOXL, 35.96, 30.14)
+
+    assert (quote.price, quote.session, quote.market_state) == (36.6533, "post", "CLOSED")
+    assert round(quote.change_percent, 2) == 1.93
 
 
 def test_yahoo_only_mode_keeps_the_close_when_there_is_no_later_print(monkeypatch) -> None:
-    _, quote = yahoo_only(monkeypatch, OVERNIGHT, {"regularMarketPrice": 35.96, "regularMarketTime": CLOSE_TIME})
+    Yahoo(monkeypatch, plain={}, night={})
+    _, quote = yahoo_only(monkeypatch, OVERNIGHT, SOXL, 35.96, 30.14)
 
     assert (quote.price, quote.session) == (35.96, None)
     assert round(quote.change_percent, 2) == 19.31
 
 
-def test_yahoo_only_mode_makes_no_extra_request_during_the_regular_session(monkeypatch) -> None:
-    ticker, quote = yahoo_only(monkeypatch, REGULAR_HOURS, SOXL_AFTER_HOURS)
+def test_yahoo_only_mode_asks_nothing_extra_during_the_regular_session(monkeypatch) -> None:
+    yahoo = Yahoo(monkeypatch)
+    ticker, quote = yahoo_only(monkeypatch, REGULAR_HOURS, SOXL, 35.96, 30.14)
 
     assert (quote.price, quote.session) == (35.96, None)
+    assert yahoo.asked == []
     assert ticker.info_reads == 0
-
-
-def test_extended_hours_poll_rests_while_no_extended_session_is_running(monkeypatch) -> None:
-    asked: list[str] = []
-    failing = {"NVDA"}
-
-    class Flaky:
-        @property
-        def info(self) -> dict:
-            raise RuntimeError("429 Too Many Requests")
-
-    def ticker(symbol: str):
-        asked.append(symbol)
-        return Flaky() if symbol in failing else FakeTicker({}, SOXL_AFTER_HOURS)
-
-    monkeypatch.setattr(yahoo_provider.yf, "Ticker", ticker)
-    provider = yahoo_provider.YahooExtendedHours()
-    watch = [SOXL, InstrumentConfig(symbol="NVDA", type="us")]
-
-    # 22:53 ET: post-market ended at 20:00, so the print cannot change.
-    at(monkeypatch, OVERNIGHT)
-    assert [quote.symbol for quote in provider.fetch_quotes(watch)] == ["SOXL"]
-    assert sorted(asked) == ["NVDA", "SOXL"]
-
-    # A minute later SOXL is left alone; NVDA failed, so it is asked again.
-    failing.clear()
-    asked.clear()
-    at(monkeypatch, OVERNIGHT + timedelta(minutes=1))
-    assert [quote.symbol for quote in provider.fetch_quotes(watch)] == ["NVDA"]
-    assert asked == ["NVDA"]
-
-    asked.clear()
-    at(monkeypatch, OVERNIGHT + timedelta(minutes=2))
-    assert provider.fetch_quotes(watch) == []
-    assert asked == []
-
-    # Late prints are picked up by the occasional recheck.
-    at(monkeypatch, OVERNIGHT + timedelta(minutes=17))
-    assert len(provider.fetch_quotes(watch)) == 2
-    assert sorted(asked) == ["NVDA", "SOXL"]
-
-
-def test_extended_hours_poll_asks_every_time_during_pre_and_post_market(monkeypatch) -> None:
-    asked: list[str] = []
-
-    def ticker(symbol: str) -> FakeTicker:
-        asked.append(symbol)
-        return FakeTicker({}, SOXL_AFTER_HOURS)
-
-    monkeypatch.setattr(yahoo_provider.yf, "Ticker", ticker)
-    provider = yahoo_provider.YahooExtendedHours()
-
-    post_market = datetime(2026, 12, 16, 22, 0, tzinfo=timezone.utc)  # Wed 17:00 ET
-    for minute in range(3):
-        at(monkeypatch, post_market + timedelta(minutes=minute))
-        assert len(provider.fetch_quotes([SOXL])) == 1
-    assert asked == ["SOXL"] * 3
-
-    # Pre-market the next morning: an overnight rest does not carry over.
-    at(monkeypatch, OVERNIGHT)
-    provider.fetch_quotes([SOXL])
-    at(monkeypatch, datetime(2026, 12, 17, 9, 30, tzinfo=timezone.utc))  # Thu 04:30 ET
-    asked.clear()
-    provider.fetch_quotes([SOXL])
-    provider.fetch_quotes([SOXL])
-    assert asked == ["SOXL"] * 2
