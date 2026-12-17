@@ -3,30 +3,33 @@ from typing import Annotated
 
 from pydantic import ValidationError
 from rich.console import Console
-from rich.live import Live
-from rich.table import Table
 import typer
 
-from ticker_watch.app import fetch_once
-from ticker_watch.cache import CacheNotFoundError, read_cache
+from ticker_watch.cache import CacheNotFoundError, CacheReadError, read_cache
 from ticker_watch.config import (
+    PRESETS,
     ConfigNotFoundError,
-    add_instrument,
+    add_instruments,
     init_config,
     load_config,
     remove_instrument,
+    resolve_instrument,
+    update_settings,
 )
-from ticker_watch.daemon import get_daemon_state, run_daemon_loop, start_daemon, stop_daemon
-from ticker_watch.render import render_compact_status, render_quotes_table
+from ticker_watch.models import INSTRUMENT_TYPES, PROVIDER_NAMES
+from ticker_watch.render import STATUS_FORMATS, render_compact_status, render_quotes_table
 
-app = typer.Typer(help="Yahoo Finance terminal quote monitor.")
+# The engine, providers and daemon are imported inside the commands that need
+# them: `status` runs once a second from a status bar and must start fast.
+
+app = typer.Typer(help="Real-time terminal quote monitor for US, Hong Kong, gold and crypto.")
 daemon_app = typer.Typer(help="Manage the background cache refresh process.")
 console = Console()
 
 
 @app.callback()
 def main() -> None:
-    """Monitor configured Yahoo Finance symbols in the terminal."""
+    """Monitor configured symbols in the terminal."""
 
 
 @app.command("init")
@@ -42,13 +45,13 @@ def init_command(
 
 @app.command("list")
 def list_command() -> None:
-    try:
-        config = load_config()
-    except ConfigNotFoundError as exc:
-        console.print(f"ticker-watch: {exc}")
-        raise typer.Exit(1) from exc
+    from rich.table import Table
 
-    table = Table(title="ticker-watch watchlist")
+    config = _load_config_or_exit()
+    table = Table(
+        title=f"ticker-watch watchlist    provider={config.provider} "
+        f"refresh={config.refresh_seconds}s stream={'on' if config.stream else 'off'}"
+    )
     table.add_column("Symbol")
     table.add_column("Name")
     table.add_column("Type")
@@ -59,9 +62,17 @@ def list_command() -> None:
 
 @app.command("once")
 def once_command() -> None:
+    from ticker_watch.app import fetch_once
+    from ticker_watch.daemon import get_daemon_state
+
     try:
-        cache = fetch_once()
-    except (ConfigNotFoundError, ValidationError) as exc:
+        state = get_daemon_state()
+        if state.running and state.cache_stale is False:
+            # The daemon's cache is at least as fresh and also carries stream ticks.
+            cache = read_cache()
+        else:
+            cache = fetch_once()
+    except (ConfigNotFoundError, ValidationError, CacheReadError) as exc:
         console.print(f"ticker-watch: {exc}")
         raise typer.Exit(1) from exc
     console.print(render_quotes_table(cache))
@@ -69,33 +80,54 @@ def once_command() -> None:
 
 @app.command("watch")
 def watch_command() -> None:
+    """Live table. Follows the daemon's cache when it is running, else fetches itself."""
+    from rich.live import Live
+
+    from ticker_watch.app import build_cache
+    from ticker_watch.cache import write_cache
+    from ticker_watch.daemon import get_daemon_state
+    from ticker_watch.engine import QuoteEngine
+
+    config = _load_config_or_exit()
+    engine = None
     try:
-        config = load_config()
-        cache = fetch_once(config)
-        with Live(render_quotes_table(cache), refresh_per_second=1) as live:
-            while True:
-                time.sleep(config.refresh_seconds)
-                config = load_config()
-                cache = fetch_once(config)
-                live.update(render_quotes_table(cache))
+        if get_daemon_state().running:
+            # One fetcher is enough: just redraw whatever the daemon writes.
+            with Live(render_quotes_table(_read_cache_or_exit()), refresh_per_second=2) as live:
+                while True:
+                    time.sleep(1)
+                    try:
+                        live.update(render_quotes_table(read_cache()))
+                    except (CacheNotFoundError, CacheReadError):
+                        continue
+        else:
+            engine = QuoteEngine(config)
+            cache = build_cache(config, engine.refresh(wait=20.0), engine.source)
+            write_cache(cache)
+            with Live(render_quotes_table(cache), refresh_per_second=2) as live:
+                while True:
+                    time.sleep(config.refresh_seconds)
+                    cache = build_cache(config, engine.refresh(wait=1.0), engine.source)
+                    write_cache(cache)
+                    live.update(render_quotes_table(cache))
     except KeyboardInterrupt:
         console.print("Stopped")
-    except (ConfigNotFoundError, ValidationError) as exc:
-        console.print(f"ticker-watch: {exc}")
-        raise typer.Exit(1) from exc
+    finally:
+        if engine is not None:
+            engine.close()
 
 
 @app.command("status")
 def status_command(
-    compact: Annotated[bool, typer.Option("--compact", help="Print compact one-line status.")] = False,
+    compact: Annotated[bool, typer.Option("--compact", help="Print compact one-line status (the default).")] = False,
     max_symbols: Annotated[
         int | None,
         typer.Option("--max-symbols", min=1, help="Maximum number of symbols to show."),
     ] = None,
     show_stale: Annotated[
         bool,
-        typer.Option("--show-stale", help="Show stale cache indicator when cache is old."),
-    ] = False,
+        typer.Option("--show-stale/--no-show-stale", help="Prefix the line with STALE when the cache is old."),
+    ] = True,
     rotate: Annotated[
         bool,
         typer.Option("--rotate", help="Rotate the visible symbol window when --max-symbols is set."),
@@ -116,35 +148,97 @@ def status_command(
         int,
         typer.Option("--marquee-step", min=1, help="Characters to move per second in --marquee mode."),
     ] = 1,
+    fmt: Annotated[
+        str,
+        typer.Option(
+            "--format",
+            "-f",
+            help="plain, ansi (terminal colours), tmux (tmux colours), "
+            "hud (JSON label for claude-hud) or json (the whole cache).",
+        ),
+    ] = "plain",
+    names: Annotated[
+        bool,
+        typer.Option("--names", help="Show configured names instead of symbols (Tencent, not 0700.HK)."),
+    ] = False,
 ) -> None:
     _ = compact
-    _ = show_stale
+    if fmt not in STATUS_FORMATS:
+        typer.echo(f"ticker-watch: --format must be one of: {', '.join(STATUS_FORMATS)}", err=True)
+        raise typer.Exit(2)
     try:
         cache = read_cache()
     except CacheNotFoundError:
-        console.print("ticker-watch: no cache yet, run `ticker-watch daemon start` or `ticker-watch once`")
+        _status_message("no cache yet, run `ticker-watch daemon start` or `ticker-watch once`", fmt)
+        return
+    except CacheReadError:
+        _status_message("cache unreadable, run `ticker-watch once`", fmt)
+        return
+    if fmt == "json":
+        typer.echo(cache.model_dump_json(indent=2))
         return
     typer.echo(
         render_compact_status(
             cache,
             max_symbols=max_symbols,
-            show_stale=True,
+            show_stale=show_stale,
             rotate=rotate,
             rotate_seconds=rotate_seconds,
             marquee=marquee,
             marquee_width=marquee_width,
             marquee_step=marquee_step,
-        )
+            fmt=fmt,
+            names=names,
+        ),
+        # Status bars read a pipe, where click would otherwise strip the escape codes.
+        color=True if fmt == "ansi" else None,
+    )
+
+
+@app.command("config")
+def config_command(
+    provider: Annotated[
+        str | None,
+        typer.Option("--provider", help="auto (real-time sources first), yahoo or tencent."),
+    ] = None,
+    refresh: Annotated[
+        int | None,
+        typer.Option("--refresh", min=1, help="Seconds between cache refreshes."),
+    ] = None,
+    stream: Annotated[
+        bool | None,
+        typer.Option("--stream/--no-stream", help="Overlay Yahoo's streaming ticks (US extended hours, crypto)."),
+    ] = None,
+) -> None:
+    """Show the data settings, or change them when options are given."""
+    if provider is not None and provider not in PROVIDER_NAMES:
+        console.print(f"ticker-watch: --provider must be one of: {', '.join(PROVIDER_NAMES)}")
+        raise typer.Exit(1)
+    try:
+        if provider is None and refresh is None and stream is None:
+            config = load_config()
+        else:
+            config = update_settings(provider=provider, refresh_seconds=refresh, stream=stream)
+    except (ConfigNotFoundError, ValidationError) as exc:
+        console.print(f"ticker-watch: {exc}")
+        raise typer.Exit(1) from exc
+    console.print(
+        f"provider={config.provider} refresh={config.refresh_seconds}s "
+        f"stream={'on' if config.stream else 'off'} symbols={len(config.watchlist)}"
     )
 
 
 @daemon_app.command("run")
 def daemon_run_command() -> None:
+    from ticker_watch.daemon import run_daemon_loop
+
     run_daemon_loop()
 
 
 @daemon_app.command("start")
 def daemon_start_command() -> None:
+    from ticker_watch.daemon import start_daemon
+
     pid, started = start_daemon()
     if started:
         console.print(f"Started ticker-watch daemon pid={pid}")
@@ -154,6 +248,8 @@ def daemon_start_command() -> None:
 
 @daemon_app.command("stop")
 def daemon_stop_command() -> None:
+    from ticker_watch.daemon import stop_daemon
+
     stopped = stop_daemon()
     if stopped:
         console.print("Stopped ticker-watch daemon")
@@ -161,46 +257,122 @@ def daemon_stop_command() -> None:
         console.print("ticker-watch daemon was not running")
 
 
+@daemon_app.command("restart")
+def daemon_restart_command() -> None:
+    from ticker_watch.daemon import start_daemon, stop_daemon
+
+    stop_daemon()
+    pid, _ = start_daemon()
+    console.print(f"Started ticker-watch daemon pid={pid}")
+
+
 @daemon_app.command("status")
 def daemon_status_command() -> None:
+    from ticker_watch.daemon import get_daemon_state
+
     state = get_daemon_state()
+    cache_text = _format_cache_state(state.cache_updated_at, state.cache_stale)
     if state.running:
-        cache_text = _format_cache_state(state.cache_updated_at, state.cache_stale)
         console.print(f"ticker-watch daemon running pid={state.pid} {cache_text}")
     else:
-        cache_text = _format_cache_state(state.cache_updated_at, state.cache_stale)
         console.print(f"ticker-watch daemon stopped {cache_text}")
 
 
 @app.command("add")
 def add_command(
-    symbol: str,
+    symbols: Annotated[
+        list[str],
+        typer.Argument(help="One or more symbols, e.g. AAPL 700 GOLD BTC ^HSI."),
+    ],
     instrument_type: Annotated[
         str | None,
-        typer.Option("--type", help="Instrument type: us, hk, or crypto."),
+        typer.Option("--type", help=f"Instrument type: {', '.join(INSTRUMENT_TYPES)}."),
     ] = None,
-    name: Annotated[str | None, typer.Option("--name", help="Display name.")] = None,
+    name: Annotated[str | None, typer.Option("--name", help="Display name (single symbol only).")] = None,
 ) -> None:
-    if instrument_type is not None and instrument_type not in {"us", "hk", "crypto"}:
-        console.print("ticker-watch: --type must be one of: us, hk, crypto")
+    if instrument_type is not None and instrument_type not in INSTRUMENT_TYPES:
+        console.print(f"ticker-watch: --type must be one of: {', '.join(INSTRUMENT_TYPES)}")
+        raise typer.Exit(1)
+    if name is not None and len(symbols) > 1:
+        console.print("ticker-watch: --name can only be used with a single symbol")
         raise typer.Exit(1)
     try:
-        config = add_instrument(symbol, instrument_type=instrument_type, name=name)
+        instruments = [resolve_instrument(symbol, instrument_type, name) for symbol in symbols]
+        add_instruments(instruments)
     except (ConfigNotFoundError, ValidationError) as exc:
         console.print(f"ticker-watch: {exc}")
         raise typer.Exit(1) from exc
-    added = next(item for item in config.watchlist if item.symbol == symbol.strip().upper())
-    console.print(f"Added {added.symbol} ({added.type})")
+    for item in instruments:
+        console.print(f"Added {item.symbol} ({item.type})", highlight=False)
+
+
+@app.command("preset")
+def preset_command(
+    names: Annotated[
+        list[str] | None,
+        typer.Argument(help=f"Groups to add: {', '.join(PRESETS)}, or all."),
+    ] = None,
+) -> None:
+    """Add a ready-made group of symbols. Symbols already on the watchlist are left alone."""
+    if not names:
+        for preset, items in PRESETS.items():
+            console.print(f"{preset}: {' '.join(item.symbol for item in items)}", highlight=False)
+        return
+    wanted = list(PRESETS) if "all" in names else names
+    unknown = [preset for preset in wanted if preset not in PRESETS]
+    if unknown:
+        console.print(f"ticker-watch: unknown preset {', '.join(unknown)} (choose from {', '.join(PRESETS)}, all)")
+        raise typer.Exit(1)
+    try:
+        before = {item.symbol for item in load_config().watchlist}
+        config = add_instruments([item for preset in wanted for item in PRESETS[preset]], replace=False)
+    except (ConfigNotFoundError, ValidationError) as exc:
+        console.print(f"ticker-watch: {exc}")
+        raise typer.Exit(1) from exc
+    added = [item.symbol for item in config.watchlist if item.symbol not in before]
+    console.print(f"Added {len(added)} symbols: {' '.join(added) or '-'}", highlight=False)
 
 
 @app.command("remove")
 def remove_command(symbol: str) -> None:
     try:
-        remove_instrument(symbol)
+        before = load_config()
+        after = remove_instrument(symbol)
     except (ConfigNotFoundError, ValidationError) as exc:
         console.print(f"ticker-watch: {exc}")
         raise typer.Exit(1) from exc
-    console.print(f"Removed {symbol.strip().upper()}")
+    removed = [item.symbol for item in before.watchlist if item not in after.watchlist]
+    if not removed:
+        console.print(f"ticker-watch: {symbol.strip().upper()} is not on the watchlist", highlight=False)
+        raise typer.Exit(1)
+    console.print(f"Removed {' '.join(removed)}", highlight=False)
+
+
+def _load_config_or_exit():
+    try:
+        return load_config()
+    except (ConfigNotFoundError, ValidationError) as exc:
+        console.print(f"ticker-watch: {exc}")
+        raise typer.Exit(1) from exc
+
+
+def _read_cache_or_exit():
+    try:
+        return read_cache()
+    except (CacheNotFoundError, CacheReadError) as exc:
+        console.print(f"ticker-watch: {exc}")
+        raise typer.Exit(1) from exc
+
+
+def _status_message(message: str, fmt: str) -> None:
+    import json
+
+    if fmt == "hud":
+        typer.echo(json.dumps({"label": "ticker: no data"}))
+    elif fmt == "json":
+        typer.echo(json.dumps({"error": message}))
+    else:
+        typer.echo(f"ticker-watch: {message}")
 
 
 def _format_cache_state(updated_at, stale) -> str:

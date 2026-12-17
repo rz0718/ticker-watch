@@ -1,5 +1,11 @@
 # Spec: `ticker-watch` — Yahoo Finance Terminal Price Monitor
 
+> This is the original MVP (0.1) spec, kept for reference. Version 0.2 goes beyond it in three
+> places: a second public data source (Tencent's quote feed) for live Hong Kong prices and spot
+> gold, Yahoo's streaming socket for US extended hours and crypto, and a `refresh_seconds` floor
+> of 1 instead of 30. The safety rules in section 16 are unchanged. See `README.md` for current
+> behaviour.
+
 ## 1. Goal
 
 Build a simple terminal CLI tool called `ticker-watch`.

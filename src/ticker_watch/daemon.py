@@ -1,17 +1,20 @@
 import errno
 import logging
+import logging.handlers
 import os
 import signal
 import subprocess
 import sys
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
-from typing import Callable, Protocol
+from typing import Callable
 
+from ticker_watch.app import build_cache
 from ticker_watch.cache import (
     CacheNotFoundError,
+    CacheReadError,
     cache_dir_path,
     is_stale,
     log_file_path,
@@ -20,15 +23,15 @@ from ticker_watch.cache import (
     write_cache,
 )
 from ticker_watch.config import load_config
-from ticker_watch.models import InstrumentConfig, Quote, QuoteCache
-from ticker_watch.yahoo_provider import YahooProvider
+from ticker_watch.engine import QuoteEngine, QuoteProvider
+from ticker_watch.models import AppConfig, Quote
 
-
-class QuoteProvider(Protocol):
-    source: str
-
-    def fetch_quotes(self, instruments: list[InstrumentConfig]) -> list[Quote]:
-        ...
+# The first cycle waits for every source so the first cache written is complete.
+FIRST_CYCLE_WAIT_SECONDS = 20.0
+# Later cycles never hold the cache back for a slow source.
+MAX_CYCLE_WAIT_SECONDS = 5.0
+DEFAULT_REFRESH_SECONDS = 5
+LOG_MAX_BYTES = 512 * 1024
 
 
 @dataclass(frozen=True)
@@ -46,41 +49,74 @@ def run_daemon_loop(
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> None:
     logger = _logger()
-    resolved_provider = provider or YahooProvider()
+    engine: QuoteEngine | None = None
+    engine_config: AppConfig | None = None
+    known_errors: dict[str, str | None] = {}
+    last_failure: str | None = None
     completed = 0
 
-    while True:
-        refresh_seconds = 60
-        try:
-            config = load_config()
-            refresh_seconds = config.refresh_seconds
-            now = datetime.now(timezone.utc)
-            source = getattr(resolved_provider, "source", "yfinance")
+    try:
+        while True:
+            cycle_started = time.monotonic()
+            refresh_seconds = DEFAULT_REFRESH_SECONDS
             try:
-                quotes = resolved_provider.fetch_quotes(config.watchlist)
+                config = load_config()
+                refresh_seconds = config.refresh_seconds
+                first_cycle = engine is None or config != engine_config
+                if first_cycle:
+                    # Config edits (add/remove/config) take effect without a restart.
+                    if engine is not None:
+                        engine.close()
+                    engine = QuoteEngine(config, provider=provider, logger=logger)
+                    engine_config = config
+                    known_errors = {}
+                    logger.info("watching %s", engine.describe())
+
+                wait = (
+                    FIRST_CYCLE_WAIT_SECONDS
+                    if first_cycle
+                    else min(refresh_seconds * 0.8, MAX_CYCLE_WAIT_SECONDS)
+                )
+                quotes = engine.refresh(wait=wait)
+                write_cache(build_cache(config, quotes, engine.source))
+                _log_changes(logger, quotes, known_errors)
+                if last_failure is not None:
+                    logger.info("daemon refresh recovered")
+                    last_failure = None
             except Exception as exc:
-                quotes = _error_quotes(config.watchlist, str(exc), now, source)
+                # A missing or broken config fails every cycle: log it once, not every few seconds.
+                failure = f"{exc.__class__.__name__}: {exc}"
+                if failure != last_failure:
+                    logger.exception("daemon refresh failed")
+                    last_failure = failure
 
-            cache = QuoteCache(
-                updated_at=now,
-                refresh_seconds=config.refresh_seconds,
-                source=source,
-                quotes=quotes,
-            )
-            write_cache(cache)
-            logger.info("wrote cache with %s quotes", len(quotes))
-        except Exception:
-            logger.exception("daemon refresh failed")
+            completed += 1
+            if iterations is not None and completed >= iterations:
+                return
+            sleep_fn(max(0.2, refresh_seconds - (time.monotonic() - cycle_started)))
+    finally:
+        if engine is not None:
+            engine.close()
 
-        completed += 1
-        if iterations is not None and completed >= iterations:
-            return
-        sleep_fn(refresh_seconds)
+
+def _log_changes(logger: logging.Logger, quotes: list[Quote], known: dict[str, str | None]) -> None:
+    # One line per state change instead of one per cycle: at a 5s refresh the
+    # old "wrote cache" line alone was 17,000 lines a day.
+    for quote in quotes:
+        if quote.symbol in known and known[quote.symbol] == quote.error:
+            continue
+        if quote.error:
+            logger.warning("%s: %s", quote.symbol, quote.error)
+        elif quote.symbol in known:
+            logger.info("%s: recovered via %s", quote.symbol, quote.source)
+        else:
+            logger.info("%s: %s via %s", quote.symbol, quote.price, quote.source)
+        known[quote.symbol] = quote.error
 
 
 def start_daemon() -> tuple[int, bool]:
     existing_pid = read_pid()
-    if existing_pid and is_process_running(existing_pid):
+    if existing_pid and is_daemon_process(existing_pid):
         return existing_pid, False
 
     cache_dir_path().mkdir(parents=True, exist_ok=True)
@@ -101,24 +137,31 @@ def stop_daemon(timeout_seconds: float = 5.0) -> bool:
     pid = read_pid()
     if pid is None:
         return False
-    if not is_process_running(pid):
+    if not is_daemon_process(pid):
         remove_pid_file()
         return False
 
     os.kill(pid, signal.SIGTERM)
-    deadline = time.time() + timeout_seconds
-    while time.time() < deadline:
-        if not is_process_running(pid):
-            remove_pid_file()
-            return True
-        time.sleep(0.1)
+    if not _wait_for_exit(pid, timeout_seconds):
+        # Still alive: do not report "stopped" for a process that keeps running.
+        os.kill(pid, signal.SIGKILL)
+        _wait_for_exit(pid, 2.0)
     remove_pid_file()
     return True
 
 
+def _wait_for_exit(pid: int, timeout_seconds: float) -> bool:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        if not is_process_running(pid):
+            return True
+        time.sleep(0.1)
+    return not is_process_running(pid)
+
+
 def get_daemon_state() -> DaemonState:
     pid = read_pid()
-    running = bool(pid and is_process_running(pid))
+    running = bool(pid and is_daemon_process(pid))
     if pid and not running:
         remove_pid_file()
         pid = None
@@ -127,7 +170,7 @@ def get_daemon_state() -> DaemonState:
         cache = read_cache()
         cache_updated_at = cache.updated_at
         cache_stale = is_stale(cache)
-    except CacheNotFoundError:
+    except (CacheNotFoundError, CacheReadError):
         cache_updated_at = None
         cache_stale = None
 
@@ -174,29 +217,23 @@ def is_process_running(pid: int) -> bool:
     return True
 
 
-def _error_quotes(
-    instruments: list[InstrumentConfig],
-    error: str,
-    now: datetime,
-    source: str,
-) -> list[Quote]:
-    return [
-        Quote(
-            symbol=item.symbol,
-            name=item.name or item.symbol,
-            type=item.type,
-            currency=None,
-            price=None,
-            previous_close=None,
-            change=None,
-            change_percent=None,
-            market_state="ERROR",
-            updated_at=now,
-            source=source,
-            error=error,
-        )
-        for item in instruments
-    ]
+def is_daemon_process(pid: int) -> bool:
+    """True when ``pid`` is alive and is a ticker-watch daemon, not a recycled PID."""
+    if not is_process_running(pid):
+        return False
+    try:
+        command = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "command="],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return True
+    if not command.strip():
+        return True
+    return "ticker_watch" in command or "ticker-watch" in command
 
 
 def _logger() -> logging.Logger:
@@ -204,7 +241,9 @@ def _logger() -> logging.Logger:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     logger = logging.getLogger("ticker_watch.daemon")
     if not logger.handlers:
-        handler = logging.FileHandler(log_path, encoding="utf-8")
+        handler = logging.handlers.RotatingFileHandler(
+            log_path, maxBytes=LOG_MAX_BYTES, backupCount=1, encoding="utf-8"
+        )
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
         logger.addHandler(handler)
         logger.setLevel(logging.INFO)
