@@ -11,9 +11,10 @@ Routing in ``auto`` mode:
   it returns the overnight price where Yahoo carries the symbol overnight and
   the last pre- or post-market price otherwise, so a symbol shows the same
   thing after a restart as before it.
-* Crypto is streamed from Yahoo too, with a poll no more often than
-  YAHOO_MIN_POLL_SECONDS behind it.
-* Anything a source cannot serve falls back: Tencent to the Yahoo poll, the
+* Crypto is streamed from Yahoo too, with the same quote poll behind it. Both
+  carry Yahoo's own figure for the day's change, so they agree.
+* Anything a source cannot serve falls back: Tencent and the crypto quote poll
+  to Yahoo's per-symbol poll (no more often than YAHOO_MIN_POLL_SECONDS), the
   US quote poll to Tencent.
 
 The newest price wins, judged by the time the source stamped on it. A failed
@@ -32,9 +33,9 @@ from ticker_watch.models import AppConfig, InstrumentConfig, Quote
 # Yahoo rate-limits aggressive polling, and each symbol is its own request.
 YAHOO_MIN_POLL_SECONDS = 30.0
 
-# How often Yahoo's quote endpoint is polled for US symbols: one request for all of
-# them, so this can run faster than the per-symbol poll above.
-YAHOO_US_POLL_SECONDS = 10.0
+# How often Yahoo's quote endpoint is polled: one request for all the symbols of a
+# kind, so this can run faster than the per-symbol poll above.
+YAHOO_QUOTE_POLL_SECONDS = 10.0
 
 _TENCENT_TYPES = ("hk", "us", "index", "commodity")
 _YAHOO_US_TYPES = ("us",)
@@ -65,10 +66,10 @@ def _make_yahoo() -> QuoteProvider:
     return YahooProvider()
 
 
-def _make_yahoo_us() -> QuoteProvider:
-    from ticker_watch.yahoo_provider import YahooUSQuotes
+def _make_yahoo_quotes() -> QuoteProvider:
+    from ticker_watch.yahoo_provider import YahooQuotePoll
 
-    return YahooUSQuotes()
+    return YahooQuotePoll()
 
 
 def _make_stream(symbols: list[str], logger: logging.Logger) -> Any:
@@ -81,7 +82,7 @@ def default_provider_factories() -> dict[str, Callable[[], QuoteProvider]]:
     return {
         "tencent": _make_tencent,
         "yahoo": _make_yahoo,
-        "yahoo_us": _make_yahoo_us,
+        "yahoo_quotes": _make_yahoo_quotes,
     }
 
 
@@ -263,17 +264,25 @@ class QuoteEngine:
         if config.provider == "tencent":
             return [_Route("tencent", factories["tencent"], refresh, watchlist)]
 
-        us_factory = factories.get("yahoo_us")
-        us = [item for item in watchlist if item.type in _YAHOO_US_TYPES] if us_factory else []
+        quote_poll = factories.get("yahoo_quotes")
+        us = [item for item in watchlist if item.type in _YAHOO_US_TYPES] if quote_poll else []
+        crypto = [item for item in watchlist if item.type == "crypto"] if quote_poll else []
         realtime = [item for item in watchlist if item.type in _TENCENT_TYPES and item not in us]
-        rest = [item for item in watchlist if item.type not in _TENCENT_TYPES]
+        rest = [
+            item for item in watchlist if item.type not in _TENCENT_TYPES and item not in crypto
+        ]
         yahoo = _Route("yfinance", factories["yahoo"], yahoo_interval, rest)
         tencent = _Route("tencent", factories["tencent"], refresh, realtime, fallback=yahoo)
         routes = [tencent, yahoo]
-        if us and us_factory is not None:
-            interval = max(refresh, YAHOO_US_POLL_SECONDS)
-            routes.append(_Route(yahoo.name, us_factory, interval, us, fallback=tencent, note="-us"))
-            self._yahoo_us = {item.symbol for item in us}
+        if quote_poll is not None:
+            interval = max(refresh, YAHOO_QUOTE_POLL_SECONDS)
+            if us:
+                routes.append(_Route(yahoo.name, quote_poll, interval, us, fallback=tencent, note="-us"))
+                self._yahoo_us = {item.symbol for item in us}
+            if crypto:
+                routes.append(
+                    _Route(yahoo.name, quote_poll, interval, crypto, fallback=yahoo, note="-crypto")
+                )
         return routes
 
     def _launch(self, route: _Route, now: float) -> None:

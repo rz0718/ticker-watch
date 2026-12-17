@@ -125,6 +125,7 @@ class YahooProvider:
 
     def __init__(self) -> None:
         self._after_hours: YahooExtendedHours | None = None
+        self._quote_poll: YahooQuotePoll | None = None
 
     def fetch_quotes(self, instruments: Iterable[InstrumentConfig]) -> list[Quote]:
         items = list(instruments)
@@ -132,13 +133,21 @@ class YahooProvider:
             return []
 
         now = _utcnow()
-        # Outside the regular session, US symbols also get their pre-market,
-        # post-market or overnight price: one more request for all of them.
+        # One more request for all of these: outside the regular session, US symbols
+        # get their pre-market, post-market or overnight price; crypto gets Yahoo's
+        # own figure for the day's change, the one its stream reports as well.
         late: dict[str, Quote] = {}
         if any(wants_extended_hours(item, now) for item in items):
             if self._after_hours is None:
                 self._after_hours = YahooExtendedHours()
             late = {quote.symbol: quote for quote in self._after_hours.fetch_quotes(items)}
+        crypto = [item for item in items if item.type == "crypto"]
+        if crypto:
+            if self._quote_poll is None:
+                self._quote_poll = YahooQuotePoll()
+            late.update(
+                {quote.symbol: quote for quote in self._quote_poll.fetch_quotes(crypto) if not quote.error}
+            )
         symbols = " ".join(yahoo_symbol(item.symbol) for item in items)
         try:
             tickers = yf.Tickers(symbols)
@@ -329,13 +338,13 @@ class YahooExtendedHours:
         return 0 <= (now - held[0]).total_seconds() < SETTLED_RECHECK_SECONDS
 
 
-class YahooUSQuotes(YahooExtendedHours):
-    """US stocks and ETFs from Yahoo's quote endpoint, in every session.
+class YahooQuotePoll(YahooExtendedHours):
+    """US stocks, ETFs and crypto from Yahoo's quote endpoint: one request for all symbols.
 
-    One request for all symbols. Each gets its newest print: the regular-session
-    price during the day, and after hours the overnight price where Yahoo has
-    one, otherwise the last pre- or post-market price. The stream's regular-session
-    ticks come from the same feed and land on top of this between polls.
+    Each symbol gets its newest print. For a US symbol that is the regular-session
+    price during the day, and after hours the overnight price where Yahoo has one,
+    otherwise the last pre- or post-market price. The day's change is the figure
+    Yahoo reports, which is also what its stream sends, so the two never disagree.
 
     A symbol Yahoo does not answer for is an error row, so the engine can fall
     back to another source for it.
@@ -347,7 +356,17 @@ class YahooUSQuotes(YahooExtendedHours):
             return []
         now = _utcnow()
         asked = {item.symbol: yahoo_symbol(item.symbol) for item in items}
-        rows = self._rows(list(asked.values()), us_extended_session(now), now)
+        us = [asked[item.symbol] for item in items if item.type == "us"]
+        other = [asked[item.symbol] for item in items if item.type != "us"]
+        session = us_extended_session(now)
+        if session in ("OPEN", "PRE", "POST") or not us:
+            # No overnight lookup to make: everything fits in one request.
+            self._settled.clear()
+            rows = self._plain_rows(us + other)
+        else:
+            rows = self._rows(us, session, now)
+            if other:
+                rows.update(self._plain_rows(other))
 
         quotes: list[Quote] = []
         for item in items:
@@ -389,11 +408,17 @@ def _regular_fields(row: Any) -> dict[str, Any] | None:
     price = _first_number(row, keys=("regularMarketPrice",))
     if price is None or price <= 0:
         return None
-    previous_close = _first_number(row, keys=("regularMarketPreviousClose",))
-    change = None
-    change_percent = None
-    if previous_close not in (None, 0):
-        change = price - previous_close
+    # Yahoo's own change, not one worked out from its previous-close field: for
+    # crypto that field can be a day behind the figure the change is measured from.
+    change = _first_number(row, keys=("regularMarketChange",))
+    change_percent = _first_number(row, keys=("regularMarketChangePercent",))
+    if change is not None:
+        previous_close: float | None = price - change
+    else:
+        previous_close = _first_number(row, keys=("regularMarketPreviousClose",))
+        if previous_close not in (None, 0):
+            change = price - previous_close
+    if change_percent is None and change is not None and previous_close not in (None, 0):
         change_percent = (change / previous_close) * 100
     return {
         "price": price,
@@ -408,7 +433,7 @@ def _regular_fields(row: Any) -> dict[str, Any] | None:
 def _with_extended_hours(quote: Quote, late: Quote | None) -> Quote:
     if late is None or late.quote_time is None:
         return quote
-    if quote.quote_time is not None and late.quote_time <= quote.quote_time:
+    if quote.quote_time is not None and late.quote_time < quote.quote_time:
         return quote
     fields = ("price", "previous_close", "change", "change_percent", "session", "quote_time", "market_state")
     return quote.model_copy(update={name: getattr(late, name) for name in fields})

@@ -69,7 +69,7 @@ class FakeProvider:
 
 
 class FakeUS:
-    """Stands in for YahooUSQuotes: one print per symbol; a symbol without one is an error row."""
+    """Stands in for YahooQuotePoll: one print per symbol; a symbol without one is an error row."""
 
     source = "yfinance"
 
@@ -139,7 +139,7 @@ def build(
 
     factories = {"tencent": lambda: tencent, "yahoo": lambda: yahoo}
     if us is not None:
-        factories["yahoo_us"] = lambda: us
+        factories["yahoo_quotes"] = lambda: us
     return QuoteEngine(cfg, factories=factories, stream_factory=stream_factory)
 
 
@@ -388,15 +388,19 @@ def shown(quote: Quote) -> tuple:
 def test_us_stocks_come_from_yahoo_alone_and_the_rest_from_tencent(clock) -> None:
     tencent = FakeProvider("tencent", {"0700.HK": 340.0, "XAUUSD": 3672.0, "^HSI": 21867.0})
     yahoo = FakeProvider("yfinance", {"BTC-USD": 44700.0})
-    us = FakeUS({"NVDA": (123.28, None, T0), "SOXL": (35.96, None, T0)})
+    us = FakeUS({"NVDA": (123.28, None, T0), "SOXL": (35.96, None, T0), "BTC-USD": (45100.0, None, T0)})
     engine = build(config(NVDA, SOXL, TENCENT, GOLD, HSI, BTC), tencent, yahoo, us=us)
 
     quotes = engine.refresh(wait=5)
 
     # Tencent is not asked about US stocks at all; an index is not a US stock here.
     assert tencent.calls == [["0700.HK", "XAUUSD", "^HSI"]]
-    assert us.calls == [["NVDA", "SOXL"]]
-    assert yahoo.calls == [["BTC-USD"]]
+    # One quote-endpoint request for the US symbols and one for crypto.
+    assert sorted(us.calls) == [["BTC-USD"], ["NVDA", "SOXL"]]
+    # The per-symbol poll is only a fallback now.
+    assert yahoo.calls == []
+    assert by_symbol(quotes)["BTC-USD"].price == 45100.0
+    assert "yfinance-crypto[BTC-USD]@10s" in engine.describe()
     assert [(quote.symbol, quote.source) for quote in quotes] == [
         ("NVDA", "yfinance"),
         ("SOXL", "yfinance"),
@@ -522,3 +526,37 @@ def test_yahoo_only_mode_keeps_after_hours_stream_ticks(clock) -> None:
     quote = by_symbol(engine.refresh(wait=5))["NVDA"]
 
     assert (quote.price, quote.session) == (126.4, "overnight")
+
+
+def test_crypto_is_served_by_the_stream_and_the_quote_poll_only(clock) -> None:
+    # Those two carry Yahoo's own figure for the day's change. The per-symbol poll
+    # works it out from a previous-close field that can be a day behind, which made
+    # the change jump between two values; it must stay out of the loop.
+    per_symbol = FakeProvider("yfinance", {"BTC-USD": 45100.0})
+    poll = FakeUS({"BTC-USD": (45100.0, None, T0)})
+    streams: list[FakeStream] = []
+    engine = build(config(BTC), FakeProvider("tencent"), per_symbol, streams, us=poll)
+
+    sources = set()
+    for step in range(8):
+        moment = T0 + timedelta(seconds=5 * step + 2)
+        streams[0].pending = [tick("BTC-USD", 45100.0 + step, moment, 1)]
+        poll.prints["BTC-USD"] = (45100.0 + step, None, moment + timedelta(seconds=1))
+        sources.add(by_symbol(engine.refresh(wait=5))["BTC-USD"].source)
+        clock.now += 5
+
+    assert per_symbol.calls == []
+    assert len(poll.calls) == 4
+    assert sources <= {"yahoo-stream", "yfinance"}
+
+
+def test_crypto_falls_back_to_the_per_symbol_poll(clock) -> None:
+    per_symbol = FakeProvider("yfinance", {"BTC-USD": 45100.0})
+    engine = build(config(BTC), FakeProvider("tencent"), per_symbol, us=FakeUS())
+
+    engine.refresh(wait=5)
+    clock.now += 5
+    quote = by_symbol(engine.refresh(wait=5))["BTC-USD"]
+
+    assert per_symbol.calls == [["BTC-USD"]]
+    assert (quote.price, quote.source) == (45100.0, "yfinance")

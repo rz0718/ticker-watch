@@ -544,7 +544,7 @@ def test_us_quotes_give_the_regular_price_during_the_session(monkeypatch) -> Non
     yahoo = Yahoo(monkeypatch, plain={"AAPL": AAPL_OPEN})
     at(monkeypatch, REGULAR_HOURS)
 
-    quotes = yahoo_provider.YahooUSQuotes().fetch_quotes(
+    quotes = yahoo_provider.YahooQuotePoll().fetch_quotes(
         [InstrumentConfig(symbol="AAPL", type="us"), InstrumentConfig(symbol="NOSUCH", type="us", name="NOSUCH")]
     )
 
@@ -565,7 +565,7 @@ def test_us_quotes_give_overnight_or_post_market_after_hours(monkeypatch) -> Non
     Yahoo(monkeypatch)
     at(monkeypatch, OVERNIGHT)
 
-    quotes = yahoo_provider.YahooUSQuotes().fetch_quotes([NVDA, SOXL])
+    quotes = yahoo_provider.YahooQuotePoll().fetch_quotes([NVDA, SOXL])
 
     assert shown(quotes) == {"NVDA": (125.8, "overnight"), "SOXL": (36.6533, "post")}
 
@@ -575,7 +575,88 @@ def test_us_quotes_fall_back_to_the_close_when_there_is_no_later_print(monkeypat
     Yahoo(monkeypatch, plain={"SOXL": close_only}, night={})
     at(monkeypatch, OVERNIGHT)
 
-    quote = yahoo_provider.YahooUSQuotes().fetch_quotes([SOXL])[0]
+    quote = yahoo_provider.YahooQuotePoll().fetch_quotes([SOXL])[0]
 
     assert (quote.price, quote.session, quote.market_state) == (35.96, None, "CLOSED")
     assert round(quote.change_percent, 2) == 19.31
+
+
+# What Yahoo returned for BTC on 2026-12-17: its change (0.25%) is measured from
+# 44,991.91, while its previous-close field still says 43,981.74 (which gives 2.5%).
+BTC_ROW = {
+    "symbol": "BTC-USD",
+    "shortName": "Bitcoin USD",
+    "currency": "USD",
+    "regularMarketPrice": 45102.79,
+    "regularMarketTime": 1797482443,
+    "regularMarketPreviousClose": 43981.74,
+    "regularMarketChange": 110.88,
+    "regularMarketChangePercent": 0.24644187,
+}
+BTC = InstrumentConfig(symbol="BTC-USD", type="crypto")
+
+
+def test_quote_poll_reports_yahoos_own_change_for_crypto(monkeypatch) -> None:
+    yahoo = Yahoo(monkeypatch, plain={"BTC-USD": BTC_ROW})
+    at(monkeypatch, OVERNIGHT)
+
+    quote = yahoo_provider.YahooQuotePoll().fetch_quotes([BTC])[0]
+
+    assert (quote.price, quote.session, quote.market_state) == (45102.79, None, "OPEN")
+    assert round(quote.change_percent, 2) == 0.25
+    # The base the change is measured from, not the stale previous-close field.
+    assert round(quote.previous_close, 2) == 44991.91
+    assert quote.name == "Bitcoin USD"
+    assert yahoo.asked == [("plain", ("BTC-USD",))]
+
+
+def test_quote_poll_works_the_change_out_only_when_yahoo_sends_none(monkeypatch) -> None:
+    bare = {key: value for key, value in BTC_ROW.items() if "Change" not in key}
+    Yahoo(monkeypatch, plain={"BTC-USD": bare})
+    at(monkeypatch, OVERNIGHT)
+
+    quote = yahoo_provider.YahooQuotePoll().fetch_quotes([BTC])[0]
+
+    assert quote.previous_close == 43981.74
+    assert round(quote.change_percent, 2) == 2.55
+
+
+def test_quote_poll_mixes_us_and_crypto(monkeypatch) -> None:
+    yahoo = Yahoo(monkeypatch, plain={"SOXL": SOXL_PLAIN, "NVDA": NVDA_PLAIN, "BTC-USD": BTC_ROW})
+    provider = yahoo_provider.YahooQuotePoll()
+
+    # Overnight: the overnight lookup is for US symbols only.
+    at(monkeypatch, OVERNIGHT)
+    assert shown(provider.fetch_quotes([NVDA, SOXL, BTC])) == {
+        "NVDA": (125.8, "overnight"),
+        "SOXL": (36.6533, "post"),
+        "BTC-USD": (45102.79, None),
+    }
+    assert yahoo.asked == [("night", ("NVDA", "SOXL")), ("plain", ("SOXL",)), ("plain", ("BTC-USD",))]
+
+    # A running session: one request for everything.
+    yahoo.asked.clear()
+    at(monkeypatch, POST_MARKET)
+    provider.fetch_quotes([NVDA, SOXL, BTC])
+    assert yahoo.asked == [("plain", ("NVDA", "SOXL", "BTC-USD"))]
+
+
+def test_yahoo_only_mode_takes_the_crypto_change_from_the_quote_endpoint(monkeypatch) -> None:
+    Yahoo(monkeypatch, plain={"BTC-USD": BTC_ROW})
+    at(monkeypatch, OVERNIGHT)
+    ticker = FakeTicker(
+        {"last_price": 45102.79, "previous_close": 43982.33, "currency": "USD"},
+        {},
+        {"regularMarketPrice": 45102.79, "previousClose": 43981.74, "regularMarketTime": 1797482443},
+    )
+
+    class Tickers:
+        def __init__(self, symbols: str) -> None:
+            self.tickers = {"BTC-USD": ticker}
+
+    monkeypatch.setattr(yahoo_provider.yf, "Tickers", Tickers)
+
+    quote = YahooProvider().fetch_quotes([BTC])[0]
+
+    assert quote.price == 45102.79
+    assert round(quote.change_percent, 2) == 0.25
