@@ -3,7 +3,14 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-InstrumentType = Literal["us", "hk", "crypto"]
+InstrumentType = Literal["us", "hk", "crypto", "commodity", "index"]
+ProviderName = Literal["auto", "yahoo", "tencent"]
+
+INSTRUMENT_TYPES: tuple[str, ...] = ("us", "hk", "crypto", "commodity", "index")
+PROVIDER_NAMES: tuple[str, ...] = ("auto", "yahoo", "tencent")
+
+# Trading session a price belongs to. None means the regular session.
+SESSIONS: tuple[str, ...] = ("pre", "post", "overnight")
 
 
 class InstrumentConfig(BaseModel):
@@ -31,8 +38,12 @@ class InstrumentConfig(BaseModel):
 
 
 class AppConfig(BaseModel):
-    refresh_seconds: int = Field(default=60, ge=30)
-    provider: Literal["yahoo"] = "yahoo"
+    # How often the cache is refreshed. Real-time sources are polled at this
+    # pace; Yahoo polling is throttled separately (see engine.YAHOO_MIN_POLL_SECONDS).
+    refresh_seconds: int = Field(default=5, ge=1)
+    provider: ProviderName = "auto"
+    # Overlay Yahoo's streaming socket (US pre/post/overnight and crypto ticks).
+    stream: bool = True
     watchlist: list[InstrumentConfig]
 
     @field_validator("watchlist")
@@ -53,6 +64,11 @@ class Quote(BaseModel):
     change: float | None = None
     change_percent: float | None = None
     market_state: str | None = None
+    # "pre", "post" or "overnight" when the price comes from outside the regular session.
+    session: str | None = None
+    # When the exchange/source says the price was struck (None if unknown).
+    quote_time: datetime | None = None
+    # When this tool last confirmed the quote with a source.
     updated_at: datetime
     source: str = "yfinance"
     error: str | None = None

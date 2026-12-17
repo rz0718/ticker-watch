@@ -1,12 +1,10 @@
 # ticker-watch
 
-`ticker-watch` is a small read-only terminal quote monitor backed only by Yahoo Finance through `yfinance`.
+`ticker-watch` is a small read-only terminal quote monitor for US stocks, Hong Kong stocks, gold and crypto.
 
-It supports a Rich live table for active viewing and a compact cache-backed status line for tmux.
+It keeps a compact price line visible while you work: in tmux, in the Claude Code status line, or as a live table in a spare pane. A background daemon keeps a local cache fresh every few seconds; everything on screen reads that cache.
 
 ![ticker-watch tmux marquee demo](assets/ticker-watch-tmux-demo.gif)
-
-Default tmux marquee demo with `NVDA`, `BTC`, and `0700.HK`.
 
 ## Install
 
@@ -17,116 +15,170 @@ pip install -e ".[dev]"
 ## Quick Start
 
 ```bash
-ticker-watch init
-ticker-watch list
-ticker-watch once
+ticker-watch init            # gold, S&P 500, NVDA, AAPL, TSLA, Hang Seng, Tencent, Alibaba, Meituan, BTC
 ticker-watch daemon start
 ticker-watch status
+ticker-watch watch           # live table
 ```
 
-Default symbols are `NVDA`, `BTC`, and `0700.HK`.
+```text
+XAU 3,675.54 ▲0.5% | GSPC 6,974.08 ▲1.2% | NVDA 126.02 ▲2.2% ovn | HSI 21,881 ▼0.3% | 0700.HK 340.40 ▼0.6% | BTC 44,707 ▲1.6%
+```
+
+`ovn`, `pre` and `post` mark a US price from the overnight, pre-market or post-market session. A trailing `?` after a price means that symbol has not been confirmed for a while although the rest of the cache is updating.
+
+## What Is Real-Time
+
+| Asset class | Source | How fresh |
+| --- | --- | --- |
+| Hong Kong stocks and indices | Tencent quote feed, polled every `refresh_seconds` | Live. Yahoo is 15 minutes behind for Hong Kong. |
+| Gold and silver spot (`XAUUSD`, `XAGUSD`), COMEX (`GC=F`, `SI=F`, `HG=F`, `CL=F`) | Tencent quote feed | Updates every few seconds. Yahoo has no spot gold and is 10 minutes behind on COMEX. |
+| US stocks, ETFs and indices | Tencent quote feed, plus Yahoo's streaming socket | Regular session from the poll; pre-market, post-market and overnight prints from the stream. |
+| Crypto | Yahoo's streaming socket, plus a Yahoo poll every 30s | Tick by tick. |
+
+The newest price wins, judged by the timestamp the source put on it. If a source fails, the last known price stays on screen. A symbol the Tencent feed does not carry falls back to Yahoo automatically.
+
+Both sources are public, need no key and no login. Neither is an official market-data product, so treat the numbers as indicative.
 
 ## Commands
 
 ```bash
-ticker-watch init
-ticker-watch once
-ticker-watch watch
-ticker-watch status
-ticker-watch add SYMBOL
+ticker-watch init [--force]
+ticker-watch once                      # fetch once, print the table
+ticker-watch watch                     # live table
+ticker-watch status [options]          # one line, from the cache
+ticker-watch add SYMBOL [SYMBOL...]    # --type, --name
 ticker-watch remove SYMBOL
+ticker-watch preset [gold|us|hk|crypto|all]
 ticker-watch list
-ticker-watch daemon start
-ticker-watch daemon stop
-ticker-watch daemon status
+ticker-watch config [--provider auto|yahoo|tencent] [--refresh N] [--stream/--no-stream]
+ticker-watch daemon start|stop|restart|status
 ```
 
-## tmux
+## Symbols
 
-Add this to `~/.tmux.conf`:
+Symbols follow Yahoo's spelling, with a few shortcuts:
 
 ```bash
-set -g status-right "#(ticker-watch status --compact --marquee --marquee-width 90)"
-set -g status-right-length 200
-set -g status-interval 1
+ticker-watch add AAPL MSFT BRK-B       # US
+ticker-watch add 700 9988.HK           # Hong Kong: 700, 0700.HK and 00700.HK are the same
+ticker-watch add GOLD SILVER GC=F      # spot gold (XAUUSD), spot silver (XAGUSD), COMEX gold
+ticker-watch add BTC ETH-USD           # crypto
+ticker-watch add HSI HSTECH SPX        # indices: ^HSI, ^HSTECH, ^GSPC, also ^IXIC, ^DJI, ^NDX, ^HSCEI
+ticker-watch add 0700.HK --name Tencent
 ```
 
-The status command reads `~/.cache/ticker-watch/latest.json`; it does not fetch from Yahoo directly.
+The type (`us`, `hk`, `crypto`, `commodity`, `index`) is inferred from the symbol. Pass `--type` to override it; that also turns the shortcuts off, so `ticker-watch add GOLD --type us` adds the US-listed ticker instead of spot gold.
 
-If tmux does not show prices, use the absolute path because the tmux server may not share your shell PATH:
+Presets add a ready-made group and leave symbols you already have alone:
 
 ```bash
-set -g status-right "#(/opt/homebrew/bin/ticker-watch status --compact --marquee --marquee-width 90)"
-set -g status-right-length 200
+ticker-watch preset            # show the groups
+ticker-watch preset gold hk    # add two of them
 ```
 
 ## Config
 
-`ticker-watch init` creates:
+`ticker-watch init` creates `~/.config/ticker-watch/config.yaml`:
 
 ```yaml
-refresh_seconds: 60
-provider: yahoo
+refresh_seconds: 5      # how often the cache is rewritten (minimum 1)
+provider: auto          # auto | yahoo | tencent
+stream: true            # overlay Yahoo's streaming ticks
 watchlist:
+  - symbol: XAUUSD
+    type: commodity
+    name: Gold Spot
   - symbol: NVDA
     type: us
     name: NVIDIA
-  - symbol: BTC-USD
-    type: crypto
-    name: Bitcoin
   - symbol: 0700.HK
     type: hk
     name: Tencent
 ```
 
-Add and remove symbols with:
+- `provider: auto` uses the routing in the table above. `yahoo` uses only Yahoo (poll plus stream). `tencent` uses only the Tencent feed, which has no crypto.
+- Yahoo is never polled more often than every 30 seconds, whatever `refresh_seconds` says. The stream covers the gap.
+- The daemon re-reads the config every cycle, so `add`, `remove`, `preset` and `config` take effect without a restart.
+
+A config written by 0.1 keeps working as it was (`provider: yahoo`, 60 seconds). To switch it to real-time:
 
 ```bash
-ticker-watch add AAPL --type us --name Apple
-ticker-watch add BTC-USD
-ticker-watch add 0700.HK
-ticker-watch remove AAPL
+ticker-watch config --provider auto --refresh 5
 ```
 
-When `--type` is omitted, `*-USD` is treated as crypto, `*.HK` as Hong Kong, and everything else as US.
+## Status Line
 
-## Cache And Status
+`ticker-watch status` prints one line from the cache and never touches the network. It takes about 0.1s, so calling it every second is fine.
 
-`ticker-watch once` fetches quotes, writes the cache, and prints a Rich table. `ticker-watch daemon start` starts a background process that refreshes the same cache every `refresh_seconds`.
+```bash
+ticker-watch status --max-symbols 4 --rotate         # 4 at a time, moving on every 5s
+ticker-watch status --marquee --marquee-width 90     # scrolling tape
+ticker-watch status --names                          # "Tencent" instead of "0700.HK"
+ticker-watch status --format ansi                    # coloured for a terminal
+ticker-watch status --format tmux                    # coloured for tmux
+ticker-watch status --format hud                     # {"label": "..."} for claude-hud
+ticker-watch status --format json                    # the whole cache
+```
 
-`ticker-watch status` prints one compact line:
+If the cache is older than it should be (the daemon stopped), the line starts with `STALE`. `--no-show-stale` hides that.
+
+### tmux
+
+```bash
+set -g status-right "#(ticker-watch status --format tmux --marquee --marquee-width 90)"
+set -g status-right-length 200
+set -g status-interval 1
+```
+
+If tmux does not show prices, use the absolute path, because the tmux server may not share your shell `PATH`:
+
+```bash
+set -g status-right "#(/opt/homebrew/bin/ticker-watch status --format tmux --marquee --marquee-width 90)"
+```
+
+### Claude Code
+
+Claude Code's status line is a shell command, so the ticker can sit in it whatever terminal you use. In `~/.claude/settings.json`:
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "ticker-watch status --format ansi --max-symbols 6 --rotate",
+    "refreshInterval": 5
+  }
+}
+```
+
+`refreshInterval` (seconds) makes Claude Code re-run the command while the session is idle; without it the line only updates when something happens in the conversation.
+
+To keep an existing status line and put the ticker on its own line underneath, append it to the command you already have:
 
 ```text
-NVDA 145.20 ▲1.1% | BTC 108,240 ▼0.4% | 0700.HK 388.40 ▲0.8%
+<your current command>; ticker-watch status --format ansi --max-symbols 6 --rotate
 ```
 
-If the cache is missing, it prints a short message telling you to run `ticker-watch daemon start` or `ticker-watch once`. If the cache is stale, the line starts with `STALE`.
+With [claude-hud](https://github.com/jarrodwatts/claude-hud) there is also a built-in slot. It holds 50 characters, so show two symbols at a time:
+
+```text
+... node "${plugin_dir}dist/index.js" --extra-cmd "ticker-watch status --format hud --max-symbols 2 --rotate"
+```
+
+### Any terminal
+
+Run `ticker-watch watch` in a split pane. When the daemon is running it only redraws the daemon's cache, so several panes cost nothing extra.
 
 ## Daemon
-
-The MVP daemon uses a PID file:
 
 ```bash
 ticker-watch daemon start
 ticker-watch daemon status
+ticker-watch daemon restart
 ticker-watch daemon stop
 ```
 
-The foreground loop is also available:
-
-```bash
-ticker-watch daemon run
-```
-
-Logs are written to `~/.cache/ticker-watch/ticker-watch.log`.
-
-## Watch Mode
-
-```bash
-ticker-watch watch
-```
-
-This runs a Rich live table and refreshes using the configured interval.
+The foreground loop is `ticker-watch daemon run`. The log is `~/.cache/ticker-watch/ticker-watch.log`; it records source changes and errors, not every refresh, and rotates at 512 KB.
 
 ## Files
 
@@ -134,6 +186,8 @@ This runs a Rich live table and refreshes using the configured interval.
 - Cache: `~/.cache/ticker-watch/latest.json`
 - Daemon log: `~/.cache/ticker-watch/ticker-watch.log`
 
+`TICKER_WATCH_CONFIG_DIR` and `TICKER_WATCH_CACHE_DIR` override the two directories.
+
 ## Safety
 
-This MVP is read-only. It uses only `yfinance`, no account login, no keys, and no private market data.
+Read-only. No account login, no keys, no broker API, no orders. It makes plain HTTPS requests to Yahoo Finance (through `yfinance`) and to Tencent's public quote endpoint (`qt.gtimg.cn`), and opens one WebSocket to Yahoo's streamer when `stream` is on.

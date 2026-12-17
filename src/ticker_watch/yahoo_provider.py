@@ -1,10 +1,25 @@
 import math
+import threading
 from datetime import datetime, timezone
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 import yfinance as yf
 
 from ticker_watch.models import InstrumentConfig, Quote
+from ticker_watch.sessions import market_state
+from ticker_watch.symbols import SPOT_GOLD, SPOT_SILVER, default_name
+
+MAX_WORKERS = 8
+
+# Yahoo has no spot metals; the front-month COMEX contract is the closest stand-in.
+_YAHOO_SYMBOLS: dict[str, str] = {
+    SPOT_GOLD: "GC=F",
+    SPOT_SILVER: "SI=F",
+}
+
+
+def yahoo_symbol(symbol: str) -> str:
+    return _YAHOO_SYMBOLS.get(symbol, symbol)
 
 
 class YahooProvider:
@@ -16,76 +31,114 @@ class YahooProvider:
             return []
 
         now = datetime.now(timezone.utc)
-        symbols = " ".join(item.symbol for item in items)
+        symbols = " ".join(yahoo_symbol(item.symbol) for item in items)
         try:
             tickers = yf.Tickers(symbols)
         except Exception as exc:
             return [_error_quote(item, str(exc), now) for item in items]
 
         ticker_map = getattr(tickers, "tickers", {}) or {}
-        quotes: list[Quote] = []
-        for item in items:
+
+        def fetch_one(item: InstrumentConfig) -> Quote:
             try:
-                ticker = ticker_map.get(item.symbol) or ticker_map.get(item.symbol.upper())
+                ticker = ticker_map.get(yahoo_symbol(item.symbol))
                 if ticker is None:
                     raise ValueError("No data returned")
-                quotes.append(self._normalize(item, ticker, now))
+                return self._normalize(item, ticker, now)
             except Exception as exc:
-                quotes.append(_error_quote(item, str(exc), now))
-        return quotes
+                return _error_quote(item, str(exc) or exc.__class__.__name__, now)
+
+        # Each symbol is its own HTTP round trip, so fetch them side by side.
+        return _parallel_map(fetch_one, items)
 
     def _normalize(self, item: InstrumentConfig, ticker: Any, now: datetime) -> Quote:
         fast_info = _safe_attr(ticker, "fast_info")
-        info = _safe_attr(ticker, "info") or {}
-
-        price = _first_number(
+        fast_price = _first_number(fast_info, keys=("last_price", "lastPrice"))
+        fast_previous_close = _first_number(
             fast_info,
-            info,
-            keys=(
-                "last_price",
-                "lastPrice",
-                "regularMarketPrice",
-                "currentPrice",
-                "previousClose",
-            ),
-        )
-        previous_close = _first_number(
-            fast_info,
-            info,
             keys=("previous_close", "previousClose", "regularMarketPreviousClose"),
         )
-        change = _first_number(fast_info, info, keys=("regularMarketChange", "change"))
-        change_percent = _first_number(
-            fast_info,
-            info,
-            keys=("regularMarketChangePercent", "regularMarketChangePct", "changePercent"),
-        )
+        currency = _first_text(fast_info, keys=("currency",))
+        # Filled in by the requests fast_info just made, so this costs nothing extra.
+        meta = _safe_call(ticker, "get_history_metadata") or {}
 
+        # Yahoo's own figures come first. fast_info rebuilds the previous close from
+        # hourly bars that include extended hours, which is off for US stocks and
+        # COMEX contracts (it can even flip the sign of the day's change).
+        price = _first_number(meta, keys=("regularMarketPrice",))
+        if price is None:
+            price = fast_price
+        previous_close = _first_number(meta, keys=("previousClose",))
+        if previous_close is None:
+            previous_close = fast_previous_close
+
+        info: Any = {}
+        if price is None:
+            # Slow path (one more request per symbol): only when fast_info came back empty.
+            info = _safe_attr(ticker, "info") or {}
+            price = _first_number(meta, info, keys=("regularMarketPrice", "currentPrice"))
+            if previous_close is None:
+                previous_close = _first_number(
+                    info, meta, keys=("regularMarketPreviousClose", "previousClose")
+                )
         if price is None:
             raise ValueError("No data returned")
-        if change is None and previous_close not in (None, 0):
+
+        change = None
+        change_percent = None
+        if previous_close not in (None, 0):
             change = price - previous_close
-        if change_percent is None and change is not None and previous_close not in (None, 0):
             change_percent = (change / previous_close) * 100
+
+        quote_time = _to_datetime(_get_value(meta, "regularMarketTime"))
+        provider_name = _first_text(meta, info, keys=("shortName", "longName"))
+        if item.name and item.name != item.symbol:
+            name = item.name
+        else:
+            name = default_name(item.symbol) or provider_name or item.symbol
 
         return Quote(
             symbol=item.symbol,
-            name=item.name or _first_text(info, keys=("shortName", "longName")) or item.symbol,
+            name=name,
             type=item.type,
-            currency=_first_text(fast_info, info, keys=("currency",)),
+            currency=currency or _first_text(meta, info, keys=("currency",)),
             price=price,
             previous_close=previous_close,
             change=change,
             change_percent=change_percent,
-            market_state=_first_text(
-                fast_info,
-                info,
-                keys=("market_state", "marketState", "quoteMarketState"),
-            ),
+            market_state=_first_text(info, keys=("marketState",))
+            or market_state(item.symbol, item.type, now=now, quote_time=quote_time),
+            quote_time=quote_time,
             updated_at=now,
             source=self.source,
             error=None,
         )
+
+
+def _parallel_map(function: Callable[[Any], Any], items: list[Any]) -> list[Any]:
+    """Run ``function`` over ``items`` on a few threads, keeping order. ``function`` must not raise."""
+    results: list[Any] = [None] * len(items)
+    pending = iter(enumerate(items))
+    lock = threading.Lock()
+
+    def work() -> None:
+        while True:
+            with lock:
+                step = next(pending, None)
+            if step is None:
+                return
+            index, item = step
+            results[index] = function(item)
+
+    threads = [
+        threading.Thread(target=work, daemon=True)
+        for _ in range(min(MAX_WORKERS, len(items)))
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    return results
 
 
 def _error_quote(item: InstrumentConfig, error: str, now: datetime) -> Quote:
@@ -108,6 +161,13 @@ def _error_quote(item: InstrumentConfig, error: str, now: datetime) -> Quote:
 def _safe_attr(source: Any, name: str) -> Any:
     try:
         return getattr(source, name)
+    except Exception:
+        return None
+
+
+def _safe_call(source: Any, name: str) -> Any:
+    try:
+        return getattr(source, name)()
     except Exception:
         return None
 
@@ -159,3 +219,18 @@ def _coerce_number(value: Any) -> float | None:
     if math.isnan(number) or math.isinf(number):
         return None
     return number
+
+
+def _to_datetime(value: Any) -> datetime | None:
+    if value is None:
+        return None
+    try:
+        if hasattr(value, "to_pydatetime"):
+            value = value.to_pydatetime()
+        if isinstance(value, datetime):
+            if value.tzinfo is None:
+                value = value.replace(tzinfo=timezone.utc)
+            return value.astimezone(timezone.utc)
+        return datetime.fromtimestamp(float(value), tz=timezone.utc)
+    except Exception:
+        return None

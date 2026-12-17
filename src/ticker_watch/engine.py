@@ -1,0 +1,285 @@
+"""Combines the quote sources into one consistent watchlist snapshot.
+
+Routing in ``auto`` mode:
+
+* Hong Kong, US, index and commodity symbols are polled from Tencent every
+  ``refresh_seconds`` (real time, one request for all of them).
+* Crypto is polled from Yahoo, no more often than YAHOO_MIN_POLL_SECONDS.
+* Anything Tencent cannot serve falls back to the Yahoo poll.
+* Yahoo's streaming socket overlays US and crypto ticks as they happen,
+  including pre-market, post-market and overnight prints.
+
+The newest price wins, judged by the time the source stamped on it. A failed
+fetch never erases a price that was already known.
+"""
+
+import logging
+import threading
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Callable, Protocol
+
+from ticker_watch.models import AppConfig, InstrumentConfig, Quote
+
+# Yahoo rate-limits aggressive polling, and each symbol is its own request.
+YAHOO_MIN_POLL_SECONDS = 30.0
+
+_TENCENT_TYPES = ("hk", "us", "index", "commodity")
+
+
+def _now() -> float:
+    # Indirection so tests can advance the clock.
+    return time.monotonic()
+
+
+class QuoteProvider(Protocol):
+    source: str
+
+    def fetch_quotes(self, instruments: list[InstrumentConfig]) -> list[Quote]:
+        ...
+
+
+def _make_tencent() -> QuoteProvider:
+    from ticker_watch.tencent_provider import TencentProvider
+
+    return TencentProvider()
+
+
+def _make_yahoo() -> QuoteProvider:
+    # Imported on first use: yfinance pulls in pandas and takes about a second to load.
+    from ticker_watch.yahoo_provider import YahooProvider
+
+    return YahooProvider()
+
+
+def _make_stream(symbols: list[str], logger: logging.Logger) -> Any:
+    from ticker_watch.yahoo_stream import YahooStream
+
+    return YahooStream(symbols, logger=logger)
+
+
+def default_provider_factories() -> dict[str, Callable[[], QuoteProvider]]:
+    return {"tencent": _make_tencent, "yahoo": _make_yahoo}
+
+
+class QuoteBook:
+    """Last known good quote per symbol."""
+
+    def __init__(self) -> None:
+        self._quotes: dict[str, Quote] = {}
+        self._errors: dict[str, str] = {}
+
+    def apply(self, quote: Quote) -> None:
+        if quote.error or quote.price is None:
+            self._errors[quote.symbol] = quote.error or "No data returned"
+            return
+        self._errors.pop(quote.symbol, None)
+
+        current = self._quotes.get(quote.symbol)
+        if current is None:
+            self._quotes[quote.symbol] = quote
+            return
+        if (
+            quote.quote_time is not None
+            and current.quote_time is not None
+            and quote.quote_time < current.quote_time
+        ):
+            # An older price than the one on display (say, a regular-session close
+            # arriving after an overnight tick): keep the price, note it was confirmed.
+            self._quotes[quote.symbol] = current.model_copy(update={"updated_at": quote.updated_at})
+            return
+
+        update: dict[str, Any] = {}
+        if quote.currency is None and current.currency:
+            update["currency"] = current.currency
+        if quote.name in (None, quote.symbol) and current.name:
+            update["name"] = current.name
+        self._quotes[quote.symbol] = quote.model_copy(update=update) if update else quote
+
+    def error_for(self, symbol: str) -> str | None:
+        return self._errors.get(symbol)
+
+    def snapshot(self, watchlist: list[InstrumentConfig], now: datetime, source: str) -> list[Quote]:
+        quotes: list[Quote] = []
+        for item in watchlist:
+            quote = self._quotes.get(item.symbol)
+            if quote is None:
+                quote = Quote(
+                    symbol=item.symbol,
+                    name=item.name or item.symbol,
+                    type=item.type,
+                    market_state="ERROR",
+                    updated_at=now,
+                    source=source,
+                    error=self._errors.get(item.symbol, "No data yet"),
+                )
+            quotes.append(quote)
+        return quotes
+
+
+@dataclass
+class _Route:
+    name: str
+    factory: Callable[[], QuoteProvider]
+    interval: float
+    instruments: list[InstrumentConfig]
+    fallback: "_Route | None" = None
+    provider: QuoteProvider | None = None
+    extra: dict[str, InstrumentConfig] = field(default_factory=dict)
+    next_due: float = 0.0
+    thread: threading.Thread | None = None
+    result: list[Quote] | None = None
+
+    def targets(self) -> list[InstrumentConfig]:
+        return self.instruments + list(self.extra.values())
+
+
+class QuoteEngine:
+    def __init__(
+        self,
+        config: AppConfig,
+        *,
+        provider: QuoteProvider | None = None,
+        factories: dict[str, Callable[[], QuoteProvider]] | None = None,
+        stream_factory: Callable[[list[str], logging.Logger], Any] | None = _make_stream,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        self.config = config
+        self._logger = logger or logging.getLogger("ticker_watch.engine")
+        self._book = QuoteBook()
+        self._items = {item.symbol: item for item in config.watchlist}
+        self._stream: Any = None
+        self._routes = self._plan(config, provider, factories or default_provider_factories())
+
+        if provider is None and config.stream and config.provider != "tencent" and stream_factory:
+            from ticker_watch.yahoo_stream import STREAM_TYPES
+
+            symbols = [item.symbol for item in config.watchlist if item.type in STREAM_TYPES]
+            if symbols:
+                self._stream = stream_factory(symbols, self._logger)
+                self._stream.start()
+
+    @property
+    def source(self) -> str:
+        return "+".join(route.name for route in self._routes if route.targets()) or "none"
+
+    def describe(self) -> str:
+        parts = [
+            f"{route.name}[{' '.join(item.symbol for item in route.instruments)}]@{route.interval:g}s"
+            for route in self._routes
+            if route.instruments
+        ]
+        if self._stream is not None:
+            parts.append(f"stream[{' '.join(self._stream.symbols)}]")
+        return " ".join(parts)
+
+    def refresh(self, wait: float = 0.0) -> list[Quote]:
+        """Start any poll that is due, wait up to ``wait`` seconds, and return the watchlist."""
+        started = _now()
+        for route in self._routes:
+            if route.thread is None and started >= route.next_due and route.targets():
+                self._launch(route, started)
+
+        self._collect(started + wait)
+        # A failed primary just queued symbols on its fallback; give it the same chance.
+        for route in self._routes:
+            if route.thread is None and route.extra and _now() >= route.next_due:
+                self._launch(route, _now())
+        self._collect(started + wait)
+
+        now = datetime.now(timezone.utc)
+        if self._stream is not None:
+            from ticker_watch.yahoo_stream import tick_to_quote
+
+            for tick in self._stream.drain():
+                item = self._items.get(tick.get("id"))
+                quote = tick_to_quote(item, tick, now) if item else None
+                if quote is not None:
+                    self._book.apply(quote)
+        return self._book.snapshot(self.config.watchlist, now, self.source)
+
+    def close(self) -> None:
+        if self._stream is not None:
+            self._stream.stop()
+            self._stream = None
+
+    def _plan(
+        self,
+        config: AppConfig,
+        provider: QuoteProvider | None,
+        factories: dict[str, Callable[[], QuoteProvider]],
+    ) -> list[_Route]:
+        watchlist = list(config.watchlist)
+        refresh = float(config.refresh_seconds)
+        if provider is not None:
+            name = getattr(provider, "source", "custom")
+            return [_Route(name, lambda: provider, refresh, watchlist)]
+
+        yahoo_interval = max(refresh, YAHOO_MIN_POLL_SECONDS)
+        if config.provider == "yahoo":
+            return [_Route("yfinance", factories["yahoo"], yahoo_interval, watchlist)]
+        if config.provider == "tencent":
+            return [_Route("tencent", factories["tencent"], refresh, watchlist)]
+
+        realtime = [item for item in watchlist if item.type in _TENCENT_TYPES]
+        rest = [item for item in watchlist if item.type not in _TENCENT_TYPES]
+        yahoo = _Route("yfinance", factories["yahoo"], yahoo_interval, rest)
+        tencent = _Route("tencent", factories["tencent"], refresh, realtime, fallback=yahoo)
+        return [tencent, yahoo]
+
+    def _launch(self, route: _Route, now: float) -> None:
+        targets = route.targets()
+        route.result = None
+        route.next_due = now + route.interval
+
+        def work() -> None:
+            try:
+                if route.provider is None:
+                    route.provider = route.factory()
+                route.result = list(route.provider.fetch_quotes(targets))
+            except Exception as exc:
+                message = str(exc) or exc.__class__.__name__
+                stamp = datetime.now(timezone.utc)
+                route.result = [
+                    Quote(
+                        symbol=item.symbol,
+                        name=item.name or item.symbol,
+                        type=item.type,
+                        market_state="ERROR",
+                        updated_at=stamp,
+                        source=route.name,
+                        error=message,
+                    )
+                    for item in targets
+                ]
+
+        route.thread = threading.Thread(target=work, name=f"ticker-watch-{route.name}", daemon=True)
+        route.thread.start()
+
+    def _collect(self, deadline: float) -> None:
+        for route in self._routes:
+            thread = route.thread
+            if thread is None:
+                continue
+            thread.join(max(0.0, deadline - _now()))
+            if thread.is_alive():
+                continue
+            route.thread = None
+            for quote in route.result or []:
+                self._book.apply(quote)
+                if route.fallback is None or quote.symbol not in self._items:
+                    continue
+                if quote.error or quote.price is None:
+                    if quote.symbol not in route.fallback.extra:
+                        self._logger.info(
+                            "%s: %s failed (%s), using %s",
+                            quote.symbol,
+                            route.name,
+                            quote.error,
+                            route.fallback.name,
+                        )
+                    route.fallback.extra[quote.symbol] = self._items[quote.symbol]
+                elif route.fallback.extra.pop(quote.symbol, None) is not None:
+                    self._logger.info("%s: %s recovered", quote.symbol, route.name)
+            route.result = None

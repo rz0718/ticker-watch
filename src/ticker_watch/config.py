@@ -3,7 +3,8 @@ from pathlib import Path
 
 import yaml
 
-from ticker_watch.models import AppConfig, InstrumentConfig, InstrumentType
+from ticker_watch.models import AppConfig, InstrumentConfig, InstrumentType, ProviderName
+from ticker_watch.symbols import default_name, infer_instrument_type, normalize_symbol, resolve_alias
 
 APP_NAME = "ticker-watch"
 CONFIG_FILENAME = "config.yaml"
@@ -25,14 +26,71 @@ def config_file_path() -> Path:
     return config_dir_path() / CONFIG_FILENAME
 
 
+def _item(symbol: str, name: str) -> InstrumentConfig:
+    return InstrumentConfig(symbol=symbol, type=infer_instrument_type(symbol), name=name)
+
+
+# Ready-made groups for `ticker-watch preset NAME`.
+PRESETS: dict[str, list[InstrumentConfig]] = {
+    "gold": [
+        _item("XAUUSD", "Gold Spot"),
+        _item("XAGUSD", "Silver Spot"),
+        _item("GC=F", "Gold COMEX"),
+        _item("GLD", "SPDR Gold ETF"),
+        _item("2840.HK", "SPDR Gold HK"),
+    ],
+    "us": [
+        _item("^GSPC", "S&P 500"),
+        _item("^IXIC", "Nasdaq Composite"),
+        _item("^DJI", "Dow Jones"),
+        _item("NVDA", "NVIDIA"),
+        _item("AAPL", "Apple"),
+        _item("MSFT", "Microsoft"),
+        _item("GOOGL", "Alphabet"),
+        _item("AMZN", "Amazon"),
+        _item("META", "Meta"),
+        _item("TSLA", "Tesla"),
+        _item("AVGO", "Broadcom"),
+        _item("TSM", "TSMC"),
+    ],
+    "hk": [
+        _item("^HSI", "Hang Seng"),
+        _item("^HSTECH", "Hang Seng TECH"),
+        _item("0700.HK", "Tencent"),
+        _item("9988.HK", "Alibaba"),
+        _item("3690.HK", "Meituan"),
+        _item("1810.HK", "Xiaomi"),
+        _item("1211.HK", "BYD"),
+        _item("0005.HK", "HSBC"),
+        _item("1299.HK", "AIA"),
+        _item("0388.HK", "HKEX"),
+        _item("0981.HK", "SMIC"),
+        _item("9618.HK", "JD.com"),
+    ],
+    "crypto": [
+        _item("BTC-USD", "Bitcoin"),
+        _item("ETH-USD", "Ethereum"),
+        _item("SOL-USD", "Solana"),
+    ],
+}
+
+
 def default_config() -> AppConfig:
     return AppConfig(
-        refresh_seconds=60,
-        provider="yahoo",
+        refresh_seconds=5,
+        provider="auto",
+        stream=True,
         watchlist=[
-            InstrumentConfig(symbol="NVDA", type="us", name="NVIDIA"),
-            InstrumentConfig(symbol="BTC-USD", type="crypto", name="Bitcoin"),
-            InstrumentConfig(symbol="0700.HK", type="hk", name="Tencent"),
+            _item("XAUUSD", "Gold Spot"),
+            _item("^GSPC", "S&P 500"),
+            _item("NVDA", "NVIDIA"),
+            _item("AAPL", "Apple"),
+            _item("TSLA", "Tesla"),
+            _item("^HSI", "Hang Seng"),
+            _item("0700.HK", "Tencent"),
+            _item("9988.HK", "Alibaba"),
+            _item("3690.HK", "Meituan"),
+            _item("BTC-USD", "Bitcoin"),
         ],
     )
 
@@ -50,8 +108,11 @@ def save_config(config: AppConfig, path: Path | None = None) -> Path:
     config_path = path or config_file_path()
     config_path.parent.mkdir(parents=True, exist_ok=True)
     data = config.model_dump(mode="json", exclude_none=True)
-    with config_path.open("w", encoding="utf-8") as file:
-        yaml.safe_dump(data, file, sort_keys=False)
+    # Write-then-rename: the daemon re-reads this file every cycle.
+    temp_path = config_path.with_suffix(f"{config_path.suffix}.{os.getpid()}.tmp")
+    with temp_path.open("w", encoding="utf-8") as file:
+        yaml.safe_dump(data, file, sort_keys=False, allow_unicode=True)
+    temp_path.replace(config_path)
     return config_path
 
 
@@ -63,13 +124,23 @@ def init_config(force: bool = False, path: Path | None = None) -> tuple[Path, bo
     return config_path, True
 
 
-def infer_instrument_type(symbol: str) -> InstrumentType:
-    normalized = symbol.strip().upper()
-    if normalized.endswith("-USD"):
-        return "crypto"
-    if normalized.endswith(".HK"):
-        return "hk"
-    return "us"
+def resolve_instrument(
+    symbol: str,
+    instrument_type: InstrumentType | None = None,
+    name: str | None = None,
+) -> InstrumentConfig:
+    """Turn what the user typed into a watchlist entry.
+
+    Without an explicit type, friendly aliases apply (``GOLD`` -> ``XAUUSD``,
+    ``BTC`` -> ``BTC-USD``) and the type is inferred from the symbol's shape.
+    """
+    resolved = symbol if instrument_type else resolve_alias(symbol)
+    normalized = normalize_symbol(resolved, instrument_type)
+    return InstrumentConfig(
+        symbol=normalized,
+        type=instrument_type or infer_instrument_type(normalized),
+        name=name or default_name(normalized) or normalized,
+    )
 
 
 def add_instrument(
@@ -78,43 +149,58 @@ def add_instrument(
     name: str | None = None,
     path: Path | None = None,
 ) -> AppConfig:
+    return add_instruments([resolve_instrument(symbol, instrument_type, name)], path=path)
+
+
+def add_instruments(
+    instruments: list[InstrumentConfig],
+    *,
+    replace: bool = True,
+    path: Path | None = None,
+) -> AppConfig:
+    """Append instruments to the watchlist. Existing symbols are replaced, or kept if ``replace`` is False."""
     config = load_config(path)
-    normalized_symbol = symbol.strip().upper()
-    resolved_type = instrument_type or infer_instrument_type(normalized_symbol)
-    updated = InstrumentConfig(
-        symbol=normalized_symbol,
-        type=resolved_type,
-        name=name or normalized_symbol,
-    )
-
-    next_watchlist: list[InstrumentConfig] = []
-    replaced = False
-    for item in config.watchlist:
-        if item.symbol == updated.symbol:
-            next_watchlist.append(updated)
-            replaced = True
+    watchlist = list(config.watchlist)
+    positions = {item.symbol: index for index, item in enumerate(watchlist)}
+    for instrument in instruments:
+        if instrument.symbol in positions:
+            if replace:
+                watchlist[positions[instrument.symbol]] = instrument
         else:
-            next_watchlist.append(item)
-    if not replaced:
-        next_watchlist.append(updated)
-
-    next_config = AppConfig(
-        refresh_seconds=config.refresh_seconds,
-        provider=config.provider,
-        watchlist=next_watchlist,
-    )
+            positions[instrument.symbol] = len(watchlist)
+            watchlist.append(instrument)
+    next_config = config.model_copy(update={"watchlist": watchlist})
     save_config(next_config, path)
     return next_config
 
 
 def remove_instrument(symbol: str, path: Path | None = None) -> AppConfig:
     config = load_config(path)
-    normalized_symbol = symbol.strip().upper()
-    next_watchlist = [item for item in config.watchlist if item.symbol != normalized_symbol]
-    next_config = AppConfig(
-        refresh_seconds=config.refresh_seconds,
-        provider=config.provider,
-        watchlist=next_watchlist,
+    targets = {normalize_symbol(symbol), normalize_symbol(resolve_alias(symbol))}
+    next_watchlist = [item for item in config.watchlist if item.symbol not in targets]
+    # Re-validate: an empty watchlist is rejected rather than saved.
+    next_config = AppConfig.model_validate(
+        {**config.model_dump(mode="json"), "watchlist": [item.model_dump() for item in next_watchlist]}
     )
+    save_config(next_config, path)
+    return next_config
+
+
+def update_settings(
+    *,
+    provider: ProviderName | None = None,
+    refresh_seconds: int | None = None,
+    stream: bool | None = None,
+    path: Path | None = None,
+) -> AppConfig:
+    config = load_config(path)
+    data = config.model_dump(mode="json")
+    if provider is not None:
+        data["provider"] = provider
+    if refresh_seconds is not None:
+        data["refresh_seconds"] = refresh_seconds
+    if stream is not None:
+        data["stream"] = stream
+    next_config = AppConfig.model_validate(data)
     save_config(next_config, path)
     return next_config

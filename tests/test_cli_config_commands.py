@@ -51,3 +51,98 @@ def test_add_command_infers_type(runner: CliRunner, isolated_paths) -> None:
     assert result.exit_code == 0
     added = next(item for item in load_config().watchlist if item.symbol == "ETH-USD")
     assert added.type == "crypto"
+
+
+def test_add_accepts_several_symbols_and_aliases(runner: CliRunner, isolated_paths) -> None:
+    assert runner.invoke(app, ["init"]).exit_code == 0
+
+    result = runner.invoke(app, ["add", "gold", "700", "msft"])
+
+    assert result.exit_code == 0
+    assert "Added XAUUSD (commodity)" in result.output
+    assert "Added 0700.HK (hk)" in result.output
+    assert "Added MSFT (us)" in result.output
+    symbols = [item.symbol for item in load_config().watchlist]
+    assert symbols.count("0700.HK") == 1
+    assert "MSFT" in symbols
+
+
+def test_add_rejects_name_with_several_symbols(runner: CliRunner, isolated_paths) -> None:
+    assert runner.invoke(app, ["init"]).exit_code == 0
+
+    result = runner.invoke(app, ["add", "AAPL", "MSFT", "--name", "Apple"])
+
+    assert result.exit_code == 1
+    assert "single symbol" in result.output
+
+
+def test_add_rejects_unknown_type(runner: CliRunner, isolated_paths) -> None:
+    assert runner.invoke(app, ["init"]).exit_code == 0
+
+    result = runner.invoke(app, ["add", "AAPL", "--type", "bond"])
+
+    assert result.exit_code == 1
+    assert "commodity" in result.output
+
+
+def test_remove_reports_symbol_that_is_not_listed(runner: CliRunner, isolated_paths) -> None:
+    assert runner.invoke(app, ["init"]).exit_code == 0
+
+    result = runner.invoke(app, ["remove", "ZZZZ"])
+
+    assert result.exit_code == 1
+    assert "not on the watchlist" in result.output
+
+
+def test_remove_accepts_alias(runner: CliRunner, isolated_paths) -> None:
+    assert runner.invoke(app, ["init"]).exit_code == 0
+
+    result = runner.invoke(app, ["remove", "gold"])
+
+    assert result.exit_code == 0
+    assert "Removed XAUUSD" in result.output
+    assert all(item.symbol != "XAUUSD" for item in load_config().watchlist)
+
+
+def test_preset_adds_group_once(runner: CliRunner, isolated_paths) -> None:
+    assert runner.invoke(app, ["init"]).exit_code == 0
+
+    first = runner.invoke(app, ["preset", "gold", "hk"])
+    second = runner.invoke(app, ["preset", "gold"])
+
+    assert first.exit_code == 0
+    assert "GLD" in first.output and "^HSTECH" in first.output
+    assert "Added 0 symbols" in second.output
+    symbols = [item.symbol for item in load_config().watchlist]
+    assert len(symbols) == len(set(symbols))
+    assert {"XAGUSD", "2840.HK", "1810.HK"} <= set(symbols)
+
+
+def test_preset_rejects_unknown_group(runner: CliRunner, isolated_paths) -> None:
+    assert runner.invoke(app, ["init"]).exit_code == 0
+
+    result = runner.invoke(app, ["preset", "bonds"])
+
+    assert result.exit_code == 1
+    assert "unknown preset" in result.output
+
+
+def test_config_command_shows_and_updates_settings(runner: CliRunner, isolated_paths) -> None:
+    assert runner.invoke(app, ["init"]).exit_code == 0
+
+    shown = runner.invoke(app, ["config"])
+    changed = runner.invoke(app, ["config", "--provider", "yahoo", "--refresh", "60", "--no-stream"])
+
+    assert "provider=auto refresh=5s stream=on" in shown.output
+    assert "provider=yahoo refresh=60s stream=off" in changed.output
+    config = load_config()
+    assert (config.provider, config.refresh_seconds, config.stream) == ("yahoo", 60, False)
+
+
+def test_config_command_rejects_unknown_provider(runner: CliRunner, isolated_paths) -> None:
+    assert runner.invoke(app, ["init"]).exit_code == 0
+
+    result = runner.invoke(app, ["config", "--provider", "bloomberg"])
+
+    assert result.exit_code == 1
+    assert load_config().provider == "auto"

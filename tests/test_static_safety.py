@@ -14,7 +14,7 @@ def test_source_does_not_contain_forbidden_api_keywords() -> None:
         "moomoo",
         "futu",
     ]
-    source_root = Path("src")
+    source_root = Path(__file__).resolve().parent.parent / "src"
     source_text = "\n".join(path.read_text(encoding="utf-8") for path in source_root.rglob("*.py"))
 
     for keyword in forbidden:
