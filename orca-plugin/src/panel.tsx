@@ -91,8 +91,9 @@ function QuoteRow(props: { quote: Quote; data: Snapshot; edit: boolean }) {
   const tag = sessionTag(quote)
   const closed = quote.marketState === 'CLOSED'
   return (
-    <Row justify="between" align="center" gap="sm">
-      <Box direction="column" shrink>
+    <Box direction="row" justify="between" align="center" gap="sm">
+      {/* The name gives way (and truncates) so the price never wraps. */}
+      <Box direction="column" grow shrink minWidth={0}>
         <Row gap="xs" align="center">
           <Text weight="semibold">{compactLabel(quote)}</Text>
           {tag ? <Badge tone="accent">{tag}</Badge> : null}
@@ -108,7 +109,7 @@ function QuoteRow(props: { quote: Quote; data: Snapshot; edit: boolean }) {
           </Text>
         ) : null}
       </Box>
-      <Row gap="xs" align="center">
+      <Box direction="row" gap="xs" align="center" shrink={false}>
         {failed ? (
           <Badge tone="warning">no data</Badge>
         ) : (
@@ -130,8 +131,8 @@ function QuoteRow(props: { quote: Quote; data: Snapshot; edit: boolean }) {
             onPress={() => removeSymbol(quote.symbol)}
           />
         ) : null}
-      </Row>
-    </Row>
+      </Box>
+    </Box>
   )
 }
 
