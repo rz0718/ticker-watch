@@ -68,13 +68,13 @@ class FakeProvider:
         ]
 
 
-class FakeExtended:
-    """Stands in for YahooExtendedHours: answers only for the symbols it has a print for."""
+class FakeUS:
+    """Stands in for YahooUSQuotes: one print per symbol; a symbol without one is an error row."""
 
     source = "yfinance"
 
-    def __init__(self) -> None:
-        self.prints: dict[str, tuple[float, str, datetime]] = {}
+    def __init__(self, prints: dict[str, tuple[float, str | None, datetime]] | None = None) -> None:
+        self.prints = prints or {}
         self.calls: list[list[str]] = []
 
     def fetch_quotes(self, instruments):
@@ -82,10 +82,12 @@ class FakeExtended:
         quotes = []
         for instrument in instruments:
             if instrument.symbol not in self.prints:
+                quotes.append(bad(instrument, self.source))
                 continue
             price, session, quote_time = self.prints[instrument.symbol]
+            state = {"overnight": "OVERNIGHT", None: "OPEN"}.get(session, "CLOSED")
             quote = good(instrument, price, self.source, quote_time)
-            quotes.append(quote.model_copy(update={"session": session, "market_state": "CLOSED"}))
+            quotes.append(quote.model_copy(update={"session": session, "market_state": state}))
         return quotes
 
 
@@ -127,7 +129,7 @@ def build(
     tencent: FakeProvider,
     yahoo: FakeProvider,
     streams: list[FakeStream] | None = None,
-    extended: "FakeExtended | None" = None,
+    us: "FakeUS | None" = None,
 ):
     def stream_factory(symbols, logger):
         stream = FakeStream(symbols, logger)
@@ -136,8 +138,8 @@ def build(
         return stream
 
     factories = {"tencent": lambda: tencent, "yahoo": lambda: yahoo}
-    if extended is not None:
-        factories["yahoo_extended"] = lambda: extended
+    if us is not None:
+        factories["yahoo_us"] = lambda: us
     return QuoteEngine(cfg, factories=factories, stream_factory=stream_factory)
 
 
@@ -372,67 +374,97 @@ def test_slow_source_does_not_hold_back_the_others(clock) -> None:
 
 
 SOXL = item("SOXL", "us")
+NIGHT = T0 + timedelta(hours=6)
 
 
 def tick(symbol: str, price: float, moment: datetime, market_hours: int) -> dict:
     return {"id": symbol, "price": price, "time": str(int(moment.timestamp() * 1000)), "market_hours": market_hours}
 
 
-def test_after_hours_print_replaces_the_regular_close(clock) -> None:
-    tencent = FakeProvider("tencent", {"SOXL": 35.96, "NVDA": 123.28, "0700.HK": 340.0, "^HSI": 21867.0})
-    extended = FakeExtended()
-    extended.prints["SOXL"] = (36.65, "post", T0 + timedelta(hours=4))
-    engine = build(config(SOXL, NVDA, TENCENT, HSI), tencent, FakeProvider("yfinance"), extended=extended)
+def shown(quote: Quote) -> tuple:
+    return (quote.price, quote.session, quote.source)
 
-    quotes = by_symbol(engine.refresh(wait=5))
 
-    # Asked only about US stocks; an index or a Hong Kong stock has no extended hours.
-    assert extended.calls == [["SOXL", "NVDA"]]
-    assert (quotes["SOXL"].price, quotes["SOXL"].session, quotes["SOXL"].source) == (36.65, "post", "yfinance")
-    # Nothing newer for NVDA, so the regular close stands.
-    assert (quotes["NVDA"].price, quotes["NVDA"].session, quotes["NVDA"].source) == (123.28, None, "tencent")
+def test_us_stocks_come_from_yahoo_alone_and_the_rest_from_tencent(clock) -> None:
+    tencent = FakeProvider("tencent", {"0700.HK": 340.0, "XAUUSD": 3672.0, "^HSI": 21867.0})
+    yahoo = FakeProvider("yfinance", {"BTC-USD": 44700.0})
+    us = FakeUS({"NVDA": (123.28, None, T0), "SOXL": (35.96, None, T0)})
+    engine = build(config(NVDA, SOXL, TENCENT, GOLD, HSI, BTC), tencent, yahoo, us=us)
+
+    quotes = engine.refresh(wait=5)
+
+    # Tencent is not asked about US stocks at all; an index is not a US stock here.
+    assert tencent.calls == [["0700.HK", "XAUUSD", "^HSI"]]
+    assert us.calls == [["NVDA", "SOXL"]]
+    assert yahoo.calls == [["BTC-USD"]]
+    assert [(quote.symbol, quote.source) for quote in quotes] == [
+        ("NVDA", "yfinance"),
+        ("SOXL", "yfinance"),
+        ("0700.HK", "tencent"),
+        ("XAUUSD", "tencent"),
+        ("^HSI", "tencent"),
+        ("BTC-USD", "yfinance"),
+    ]
     assert engine.source == "tencent+yfinance"
-    assert "yfinance-afterhours[SOXL NVDA]@10s" in engine.describe()
-
-    # The close keeps arriving every cycle and must not push the newer print out.
-    clock.now += 5
-    again = by_symbol(engine.refresh(wait=5))
-    assert (again["SOXL"].price, again["SOXL"].session) == (36.65, "post")
-    assert len(tencent.calls) == 2
+    assert "yfinance-us[NVDA SOXL]@10s" in engine.describe()
 
 
-def test_after_hours_poll_runs_every_ten_seconds(clock) -> None:
-    tencent = FakeProvider("tencent", {"SOXL": 35.96})
-    extended = FakeExtended()
-    engine = build(config(SOXL, refresh=5), tencent, FakeProvider("yfinance"), extended=extended)
+def test_us_quote_poll_runs_every_ten_seconds(clock) -> None:
+    us = FakeUS({"SOXL": (35.96, None, T0)})
+    engine = build(config(SOXL, TENCENT, refresh=5), FakeProvider("tencent", {"0700.HK": 340.0}), FakeProvider("yfinance"), us=us)
 
     for _ in range(13):
         engine.refresh(wait=5)
         clock.now += 5
 
-    assert len(tencent.calls) == 13
     # 65 seconds at one poll per 10.
-    assert len(extended.calls) == 7
+    assert len(us.calls) == 7
 
 
-def test_after_hours_the_poll_is_the_only_source_for_us_symbols(clock) -> None:
-    tencent = FakeProvider("tencent", {"NVDA": 123.28, "SOXL": 35.96})
-    extended = FakeExtended()
-    extended.prints["NVDA"] = (125.8, "overnight", T0 + timedelta(hours=6))
-    extended.prints["SOXL"] = (36.65, "post", T0 + timedelta(hours=4))
+def test_regular_session_follows_the_stream(clock) -> None:
+    us = FakeUS({"NVDA": (123.28, None, T0)})
     streams: list[FakeStream] = []
-    engine = build(config(NVDA, SOXL, BTC), tencent, FakeProvider("yfinance", {"BTC-USD": 44700.0}), streams, extended=extended)
-    later = T0 + timedelta(hours=7)
+    engine = build(config(NVDA), FakeProvider("tencent"), FakeProvider("yfinance"), streams, us=us)
+
+    # Before the first tick the poll supplies the price.
+    assert shown(by_symbol(engine.refresh(wait=5))["NVDA"]) == (123.28, None, "yfinance")
+
+    streams[0].pending = [tick("NVDA", 123.9, T0 + timedelta(seconds=3), 1)]
+    clock.now += 5
+    assert shown(by_symbol(engine.refresh(wait=5))["NVDA"]) == (123.9, None, "yahoo-stream")
+
+    # The poll comes round with an older print, then with the very same one: neither
+    # changes what is shown or where it is said to come from.
+    clock.now += 10
+    assert shown(by_symbol(engine.refresh(wait=5))["NVDA"]) == (123.9, None, "yahoo-stream")
+    us.prints["NVDA"] = (123.9, None, T0 + timedelta(seconds=3))
+    clock.now += 10
+    quote = by_symbol(engine.refresh(wait=5))["NVDA"]
+    assert shown(quote) == (123.9, None, "yahoo-stream")
+    assert len(us.calls) == 3
+
+    # A symbol the stream goes quiet on moves with the poll.
+    us.prints["NVDA"] = (124.2, None, T0 + timedelta(seconds=40))
+    clock.now += 10
+    assert shown(by_symbol(engine.refresh(wait=5))["NVDA"]) == (124.2, None, "yfinance")
+
+
+def test_after_hours_the_poll_alone_decides_what_a_us_symbol_shows(clock) -> None:
+    us = FakeUS({"NVDA": (125.8, "overnight", NIGHT), "SOXL": (36.65, "post", T0 + timedelta(hours=4))})
+    streams: list[FakeStream] = []
+    yahoo = FakeProvider("yfinance", {"BTC-USD": 44700.0})
+    engine = build(config(NVDA, SOXL, BTC), FakeProvider("tencent"), yahoo, streams, us=us)
+    later = NIGHT + timedelta(hours=1)
 
     # The stream sends overnight ticks for both, newer than anything the poll has.
     streams[0].pending = [tick("NVDA", 126.4, later, 4), tick("SOXL", 37.2, later, 4), tick("BTC-USD", 45000.0, later, 1)]
     quotes = by_symbol(engine.refresh(wait=5))
 
     # They are not used: each symbol keeps showing what the poll says, with one tag.
-    assert (quotes["NVDA"].price, quotes["NVDA"].session, quotes["NVDA"].source) == (125.8, "overnight", "yfinance")
-    assert (quotes["SOXL"].price, quotes["SOXL"].session, quotes["SOXL"].source) == (36.65, "post", "yfinance")
+    assert shown(quotes["NVDA"]) == (125.8, "overnight", "yfinance")
+    assert shown(quotes["SOXL"]) == (36.65, "post", "yfinance")
     # Crypto still streams.
-    assert (quotes["BTC-USD"].price, quotes["BTC-USD"].source) == (45000.0, "yahoo-stream")
+    assert shown(quotes["BTC-USD"]) == (45000.0, None, "yahoo-stream")
 
     # Pre- and post-market ticks are left to the poll too.
     streams[0].pending = [tick("NVDA", 127.0, later + timedelta(minutes=1), 2)]
@@ -440,40 +472,53 @@ def test_after_hours_the_poll_is_the_only_source_for_us_symbols(clock) -> None:
     assert by_symbol(engine.refresh(wait=5))["NVDA"].price == 125.8
 
 
-def test_regular_session_ticks_still_stream_for_us_symbols(clock) -> None:
-    tencent = FakeProvider("tencent", {"NVDA": 123.28})
-    streams: list[FakeStream] = []
-    engine = build(config(NVDA), tencent, FakeProvider("yfinance"), streams, extended=FakeExtended())
+def test_us_symbol_yahoo_cannot_serve_falls_back_to_tencent_and_recovers(clock) -> None:
+    tencent = FakeProvider("tencent", {"0700.HK": 340.0, "SOXL": 35.9})
+    us = FakeUS({"NVDA": (123.28, None, T0)})
+    engine = build(config(NVDA, SOXL, TENCENT), tencent, FakeProvider("yfinance"), us=us)
 
-    streams[0].pending = [tick("NVDA", 123.9, T0 + timedelta(minutes=1), 1)]
-    quote = by_symbol(engine.refresh(wait=5))["NVDA"]
+    first = by_symbol(engine.refresh(wait=5))
+    assert shown(first["NVDA"]) == (123.28, None, "yfinance")
+    assert tencent.calls == [["0700.HK"]]
 
-    assert (quote.price, quote.session, quote.source) == (123.9, None, "yahoo-stream")
+    clock.now += 5
+    second = by_symbol(engine.refresh(wait=5))
+    assert tencent.calls[-1] == ["0700.HK", "SOXL"]
+    assert shown(second["SOXL"]) == (35.9, None, "tencent")
+
+    # Yahoo answers again: Tencent is no longer asked about it.
+    us.prints["SOXL"] = (36.1, None, T0 + timedelta(minutes=1))
+    clock.now += 10
+    third = by_symbol(engine.refresh(wait=5))
+    assert shown(third["SOXL"]) == (36.1, None, "yfinance")
+    clock.now += 5
+    engine.refresh(wait=5)
+    assert tencent.calls[-1] == ["0700.HK"]
 
 
-def test_after_hours_poll_only_runs_in_auto_mode(clock) -> None:
-    extended = FakeExtended()
-    tencent = FakeProvider("tencent", {"SOXL": 35.96, "0700.HK": 340.0})
+def test_us_quote_poll_only_runs_in_auto_mode(clock) -> None:
+    us = FakeUS()
+    tencent = FakeProvider("tencent", {"SOXL": 35.96, "0700.HK": 340.0, "^HSI": 21867.0})
     yahoo = FakeProvider("yfinance", {"SOXL": 35.96, "0700.HK": 340.0})
 
     for provider in ("tencent", "yahoo"):
-        engine = build(config(SOXL, TENCENT, provider=provider), tencent, yahoo, extended=extended)
+        engine = build(config(SOXL, TENCENT, provider=provider), tencent, yahoo, us=us)
         engine.refresh(wait=5)
-        assert "afterhours" not in engine.describe()
+        assert "yfinance-us" not in engine.describe()
 
     # And not when the watchlist has no US stock.
-    engine = build(config(TENCENT, HSI), tencent, yahoo, extended=extended)
+    engine = build(config(TENCENT, HSI), tencent, yahoo, us=us)
     engine.refresh(wait=5)
-    assert extended.calls == []
+    assert us.calls == []
 
 
 def test_yahoo_only_mode_keeps_after_hours_stream_ticks(clock) -> None:
     # One provider there, so its stream and its poll are the same source.
     yahoo = FakeProvider("yfinance", {"NVDA": 123.28})
     streams: list[FakeStream] = []
-    engine = build(config(NVDA, provider="yahoo"), FakeProvider("tencent"), yahoo, streams, extended=FakeExtended())
+    engine = build(config(NVDA, provider="yahoo"), FakeProvider("tencent"), yahoo, streams, us=FakeUS())
 
-    streams[0].pending = [tick("NVDA", 126.4, T0 + timedelta(hours=7), 4)]
+    streams[0].pending = [tick("NVDA", 126.4, NIGHT + timedelta(hours=1), 4)]
     quote = by_symbol(engine.refresh(wait=5))["NVDA"]
 
     assert (quote.price, quote.session) == (126.4, "overnight")

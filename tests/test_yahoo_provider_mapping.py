@@ -524,3 +524,58 @@ def test_yahoo_only_mode_asks_nothing_extra_during_the_regular_session(monkeypat
     assert (quote.price, quote.session) == (35.96, None)
     assert yahoo.asked == []
     assert ticker.info_reads == 0
+
+
+AAPL_OPEN = {
+    "symbol": "AAPL",
+    "marketState": "REGULAR",
+    "shortName": "Apple Inc.",
+    "currency": "USD",
+    "regularMarketPrice": 327.1,
+    "regularMarketTime": 1797530400,  # Thu 13:00 ET
+    "regularMarketPreviousClose": 326.57,
+    # This morning's pre-market print is still in the payload.
+    "preMarketPrice": 328.4,
+    "preMarketTime": 1797517000,
+}
+
+
+def test_us_quotes_give_the_regular_price_during_the_session(monkeypatch) -> None:
+    yahoo = Yahoo(monkeypatch, plain={"AAPL": AAPL_OPEN})
+    at(monkeypatch, REGULAR_HOURS)
+
+    quotes = yahoo_provider.YahooUSQuotes().fetch_quotes(
+        [InstrumentConfig(symbol="AAPL", type="us"), InstrumentConfig(symbol="NOSUCH", type="us", name="NOSUCH")]
+    )
+
+    aapl, missing = quotes
+    assert (aapl.price, aapl.session, aapl.market_state, aapl.source) == (327.1, None, "OPEN", "yfinance")
+    assert aapl.previous_close == 326.57
+    assert round(aapl.change_percent, 2) == 0.16
+    assert aapl.quote_time == datetime.fromtimestamp(1797530400, tz=timezone.utc)
+    # No name in the watchlist entry, so Yahoo's is used.
+    assert (aapl.name, aapl.currency) == ("Apple Inc.", "USD")
+    # An error row, so the engine can try another source for it.
+    assert (missing.price, missing.error) == (None, "No data returned")
+    # One request for every symbol; no overnight lookup while the market is open.
+    assert yahoo.asked == [("plain", ("AAPL", "NOSUCH"))]
+
+
+def test_us_quotes_give_overnight_or_post_market_after_hours(monkeypatch) -> None:
+    Yahoo(monkeypatch)
+    at(monkeypatch, OVERNIGHT)
+
+    quotes = yahoo_provider.YahooUSQuotes().fetch_quotes([NVDA, SOXL])
+
+    assert shown(quotes) == {"NVDA": (125.8, "overnight"), "SOXL": (36.6533, "post")}
+
+
+def test_us_quotes_fall_back_to_the_close_when_there_is_no_later_print(monkeypatch) -> None:
+    close_only = {"symbol": "SOXL", "regularMarketPrice": 35.96, "regularMarketTime": CLOSE_TIME, "regularMarketPreviousClose": 30.14}
+    Yahoo(monkeypatch, plain={"SOXL": close_only}, night={})
+    at(monkeypatch, OVERNIGHT)
+
+    quote = yahoo_provider.YahooUSQuotes().fetch_quotes([SOXL])[0]
+
+    assert (quote.price, quote.session, quote.market_state) == (35.96, None, "CLOSED")
+    assert round(quote.change_percent, 2) == 19.31

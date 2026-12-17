@@ -281,8 +281,8 @@ class YahooExtendedHours:
         return quotes
 
     def _rows(self, symbols: list[str], session: str, now: datetime) -> dict[str, dict]:
-        if session in ("PRE", "POST"):
-            # A pre/post session is running: its prints move, ask every time.
+        if session in ("OPEN", "PRE", "POST"):
+            # A session is running: its prints move, ask every time.
             self._settled.clear()
             return self._plain_rows(symbols)
 
@@ -327,6 +327,82 @@ class YahooExtendedHours:
         if held is None:
             return False
         return 0 <= (now - held[0]).total_seconds() < SETTLED_RECHECK_SECONDS
+
+
+class YahooUSQuotes(YahooExtendedHours):
+    """US stocks and ETFs from Yahoo's quote endpoint, in every session.
+
+    One request for all symbols. Each gets its newest print: the regular-session
+    price during the day, and after hours the overnight price where Yahoo has
+    one, otherwise the last pre- or post-market price. The stream's regular-session
+    ticks come from the same feed and land on top of this between polls.
+
+    A symbol Yahoo does not answer for is an error row, so the engine can fall
+    back to another source for it.
+    """
+
+    def fetch_quotes(self, instruments: Iterable[InstrumentConfig]) -> list[Quote]:
+        items = list(instruments)
+        if not items:
+            return []
+        now = _utcnow()
+        asked = {item.symbol: yahoo_symbol(item.symbol) for item in items}
+        rows = self._rows(list(asked.values()), us_extended_session(now), now)
+
+        quotes: list[Quote] = []
+        for item in items:
+            row = rows.get(asked[item.symbol])
+            fields = (extended_hours_fields(row) or _regular_fields(row)) if row else None
+            if fields is None:
+                quotes.append(_error_quote(item, "No data returned", now))
+                continue
+            if item.name and item.name != item.symbol:
+                name = item.name
+            else:
+                name = (
+                    default_name(item.symbol)
+                    or _first_text(row, keys=("shortName", "longName"))
+                    or item.symbol
+                )
+            quotes.append(
+                Quote(
+                    symbol=item.symbol,
+                    name=name,
+                    type=item.type,
+                    currency=_first_text(row, keys=("currency",)),
+                    market_state=market_state(
+                        item.symbol,
+                        item.type,
+                        now=now,
+                        quote_time=fields["quote_time"],
+                        session=fields["session"],
+                    ),
+                    updated_at=now,
+                    source=self.source,
+                    **fields,
+                )
+            )
+        return quotes
+
+
+def _regular_fields(row: Any) -> dict[str, Any] | None:
+    price = _first_number(row, keys=("regularMarketPrice",))
+    if price is None or price <= 0:
+        return None
+    previous_close = _first_number(row, keys=("regularMarketPreviousClose",))
+    change = None
+    change_percent = None
+    if previous_close not in (None, 0):
+        change = price - previous_close
+        change_percent = (change / previous_close) * 100
+    return {
+        "price": price,
+        "previous_close": previous_close,
+        "change": change,
+        "change_percent": change_percent,
+        "session": None,
+        "quote_time": _to_datetime(_get_value(row, "regularMarketTime")),
+    }
 
 
 def _with_extended_hours(quote: Quote, late: Quote | None) -> Quote:
