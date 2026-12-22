@@ -2,6 +2,10 @@
 
 Routing in ``auto`` mode:
 
+* With a Longbridge login, US and Hong Kong stocks and the Hang Seng indices are
+  polled from Longbridge every ``refresh_seconds``, in every session. The sources
+  below take over for a symbol Longbridge does not answer for, and are what is
+  used without a login.
 * Hong Kong, index and commodity symbols are polled from Tencent every
   ``refresh_seconds`` (real time, one request for all of them).
 * US stocks and ETFs come from Yahoo alone. During the regular session the
@@ -77,6 +81,12 @@ def _make_yahoo_quotes() -> QuoteProvider:
     return YahooQuotePoll()
 
 
+def _make_longbridge() -> QuoteProvider:
+    from ticker_watch.longbridge_provider import LongbridgeProvider
+
+    return LongbridgeProvider()
+
+
 def _make_stream(symbols: list[str], logger: logging.Logger) -> Any:
     from ticker_watch.yahoo_stream import YahooStream
 
@@ -90,11 +100,16 @@ def _make_coinbase(symbols: list[str], logger: logging.Logger) -> Any:
 
 
 def default_provider_factories() -> dict[str, Callable[[], QuoteProvider]]:
-    return {
+    from ticker_watch import longbridge_provider
+
+    factories = {
         "tencent": _make_tencent,
         "yahoo": _make_yahoo,
         "yahoo_quotes": _make_yahoo_quotes,
     }
+    if longbridge_provider.is_ready():
+        factories["longbridge"] = _make_longbridge
+    return factories
 
 
 class QuoteBook:
@@ -176,6 +191,8 @@ class _Route:
     fallback: "_Route | None" = None
     # Tells two routes to the same source apart in the log.
     note: str = ""
+    # While this route answers for a symbol, prices for it from elsewhere are not shown.
+    exclusive: bool = False
     provider: QuoteProvider | None = None
     extra: dict[str, InstrumentConfig] = field(default_factory=dict)
     next_due: float = 0.0
@@ -206,6 +223,8 @@ class QuoteEngine:
         # US symbols served by Yahoo's quote poll, in every session.
         self._yahoo_us: set[str] = set()
         self._coinbase_serving: set[str] = set()
+        # Symbols whose latest Longbridge poll succeeded.
+        self._longbridge_serving: set[str] = set()
         self._routes = self._plan(config, provider, factories or default_provider_factories())
 
         streaming = provider is None and config.stream and config.provider != "tencent"
@@ -272,7 +291,7 @@ class QuoteEngine:
                 if quote.session and quote.symbol in self._yahoo_us:
                     # After hours the poll alone decides what a US symbol shows.
                     continue
-                if quote.symbol in self._coinbase_serving:
+                if quote.symbol in self._coinbase_serving or quote.symbol in self._longbridge_serving:
                     continue
                 self._book.apply(quote)
         if self._coinbase is not None:
@@ -315,6 +334,15 @@ class QuoteEngine:
             return [_Route("tencent", factories["tencent"], refresh, watchlist)]
 
         quote_poll = factories.get("yahoo_quotes")
+        longbridge_us: list[InstrumentConfig] = []
+        longbridge_hk: list[InstrumentConfig] = []
+        if "longbridge" in factories:
+            from ticker_watch.longbridge_provider import longbridge_code
+
+            covered = [item for item in watchlist if longbridge_code(item)]
+            longbridge_us = [item for item in covered if item.type == "us"]
+            longbridge_hk = [item for item in covered if item.type != "us"]
+            watchlist = [item for item in watchlist if item not in covered]
         us = [item for item in watchlist if item.type in _YAHOO_US_TYPES] if quote_poll else []
         crypto = [item for item in watchlist if item.type == "crypto"] if quote_poll else []
         japan = [item for item in watchlist if item.type == "jp"] if quote_poll else []
@@ -327,17 +355,38 @@ class QuoteEngine:
         yahoo = _Route("yfinance", factories["yahoo"], yahoo_interval, rest)
         tencent = _Route("tencent", factories["tencent"], refresh, realtime, fallback=yahoo)
         routes = [tencent, yahoo]
+        us_fallback = tencent
         if quote_poll is not None:
             interval = max(refresh, YAHOO_QUOTE_POLL_SECONDS)
-            if us:
-                routes.append(_Route(yahoo.name, quote_poll, interval, us, fallback=tencent, note="-us"))
-                self._yahoo_us = {item.symbol for item in us}
+            if us or longbridge_us:
+                us_fallback = _Route(yahoo.name, quote_poll, interval, us, fallback=tencent, note="-us")
+                routes.append(us_fallback)
+                self._yahoo_us = {item.symbol for item in us + longbridge_us}
             if crypto:
                 routes.append(
                     _Route(yahoo.name, quote_poll, interval, crypto, fallback=yahoo, note="-crypto")
                 )
             if japan:
                 routes.append(_Route(yahoo.name, quote_poll, interval, japan, fallback=yahoo, note="-jp"))
+        if longbridge_us or longbridge_hk:
+            # Two routes because the fallbacks differ; they share one connection.
+            longbridge = factories["longbridge"]()
+            for items, fallback, note in (
+                (longbridge_us, us_fallback, "-us"),
+                (longbridge_hk, tencent, "-hk"),
+            ):
+                if items:
+                    routes.append(
+                        _Route(
+                            "longbridge",
+                            lambda: longbridge,
+                            refresh,
+                            items,
+                            fallback=fallback,
+                            note=note,
+                            exclusive=True,
+                        )
+                    )
         return routes
 
     def _launch(self, route: _Route, now: float) -> None:
@@ -382,10 +431,16 @@ class QuoteEngine:
                 if quote.symbol in self._coinbase_serving:
                     # Coinbase has it; leave the fallback chain alone as well.
                     continue
+                failed = bool(quote.error) or quote.price is None
+                if route.exclusive:
+                    (self._longbridge_serving.discard if failed else self._longbridge_serving.add)(quote.symbol)
+                elif quote.symbol in self._longbridge_serving:
+                    # A fallback poll that was still under way when Longbridge came back.
+                    continue
                 self._book.apply(quote)
                 if route.fallback is None or quote.symbol not in self._items:
                     continue
-                if quote.error or quote.price is None:
+                if failed:
                     if quote.symbol not in route.fallback.extra:
                         self._logger.info(
                             "%s: %s failed (%s), using %s",
@@ -397,4 +452,9 @@ class QuoteEngine:
                     route.fallback.extra[quote.symbol] = self._items[quote.symbol]
                 elif route.fallback.extra.pop(quote.symbol, None) is not None:
                     self._logger.info("%s: %s recovered", quote.symbol, route.name)
+                    # The fallback may have handed the symbol further down.
+                    further = route.fallback.fallback
+                    while further is not None:
+                        further.extra.pop(quote.symbol, None)
+                        further = further.fallback
             route.result = None

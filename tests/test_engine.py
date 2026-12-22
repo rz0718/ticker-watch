@@ -697,3 +697,108 @@ def test_tokyo_stocks_fall_back_to_the_per_symbol_poll(clock) -> None:
     assert per_symbol.calls == [["6525.T"]]
     assert tencent.calls == []
     assert (quote.price, quote.error) == (5031.0, None)
+
+
+# --- Longbridge --------------------------------------------------------------
+
+
+def build_longbridge(cfg, longbridge, tencent, yahoo, us, streams=None):
+    def stream_factory(symbols, logger):
+        stream = FakeStream(symbols, logger)
+        if streams is not None:
+            streams.append(stream)
+        return stream
+
+    return QuoteEngine(
+        cfg,
+        factories={
+            "tencent": lambda: tencent,
+            "yahoo": lambda: yahoo,
+            "yahoo_quotes": lambda: us,
+            "longbridge": lambda: longbridge,
+        },
+        stream_factory=stream_factory,
+        coinbase_factory=None,
+    )
+
+
+def test_longbridge_serves_us_and_hk_and_leaves_the_rest_alone(clock) -> None:
+    longbridge = FakeProvider("longbridge", {"NVDA": 136.9, "0700.HK": 346.4, "^HSI": 22264.0})
+    tencent = FakeProvider("tencent", {"XAUUSD": 3672.0})
+    us = FakeUS({"BTC-USD": (44700.0, None, T0), "6525.T": (5031.0, None, T0)})
+    engine = build_longbridge(
+        config(NVDA, TENCENT, HSI, GOLD, BTC, item("6525.T", "jp")), longbridge, tencent, FakeProvider("yfinance"), us
+    )
+
+    quotes = by_symbol(engine.refresh(wait=5))
+    assert {symbol: quote.source for symbol, quote in quotes.items()} == {
+        "NVDA": "longbridge",
+        "0700.HK": "longbridge",
+        "^HSI": "longbridge",
+        "XAUUSD": "tencent",
+        "BTC-USD": "yfinance",
+        "6525.T": "yfinance",
+    }
+    assert sorted(longbridge.calls) == [["0700.HK", "^HSI"], ["NVDA"]]
+    assert tencent.calls == [["XAUUSD"]]
+    assert sorted(us.calls) == [["6525.T"], ["BTC-USD"]]
+
+
+def test_longbridge_outage_falls_back_per_market_and_recovers(clock) -> None:
+    longbridge = FakeProvider("longbridge", {"NVDA": 136.9, "SOXL": 40.4, "0700.HK": 346.4})
+    later = T0 + timedelta(minutes=1)
+    tencent = FakeProvider("tencent", {"0700.HK": 346.8, "SOXL": 40.6})
+    tencent.times = {"0700.HK": later, "SOXL": later}
+    yahoo = FakeProvider("yfinance")
+    us = FakeUS({"NVDA": (137.1, "overnight", later)})
+    engine = build_longbridge(config(NVDA, SOXL, TENCENT, stream=False), longbridge, tencent, yahoo, us)
+    assert {quote.source for quote in engine.refresh(wait=5)} == {"longbridge"}
+    assert (tencent.calls, us.calls) == ([], [])
+
+    longbridge.fail = TimeoutError("no answer")
+    clock.now += 5
+    engine.refresh(wait=5)
+    clock.now += 10
+    quotes = by_symbol(engine.refresh(wait=5))
+    assert (quotes["NVDA"].price, quotes["NVDA"].source) == (137.1, "yfinance")
+    assert (quotes["0700.HK"].price, quotes["0700.HK"].source) == (346.8, "tencent")
+    # Yahoo's quote poll lacks SOXL, so it went one step further.
+    assert (quotes["SOXL"].price, quotes["SOXL"].source) == (40.6, "tencent")
+
+    longbridge.fail = None
+    longbridge.times = {symbol: later + timedelta(minutes=1) for symbol in longbridge.prices}
+    clock.now += 10
+    engine.refresh(wait=5)
+    tencent.calls.clear()
+    us.calls.clear()
+    clock.now += 60
+    assert {quote.source for quote in engine.refresh(wait=5)} == {"longbridge"}
+    assert (tencent.calls, us.calls, yahoo.calls) == ([], [], [])
+
+
+def test_yahoo_ticks_are_not_shown_while_longbridge_serves(clock) -> None:
+    streams: list[FakeStream] = []
+    longbridge = FakeProvider("longbridge", {"NVDA": 136.9})
+    engine = build_longbridge(
+        config(NVDA), longbridge, FakeProvider("tencent"), FakeProvider("yfinance"), FakeUS(), streams
+    )
+    engine.refresh(wait=5)
+    tick = {"id": "NVDA", "price": 150.0, "time": int((T0 + timedelta(hours=1)).timestamp() * 1000), "market_hours": 1}
+
+    streams[0].pending = [dict(tick)]
+    assert by_symbol(engine.refresh())["NVDA"].price == 136.9
+
+    longbridge.fail = TimeoutError("no answer")
+    clock.now += 5
+    streams[0].pending = [dict(tick)]
+    quote = by_symbol(engine.refresh(wait=5))["NVDA"]
+    assert (quote.price, quote.source) == (150.0, "yahoo-stream")
+
+
+def test_longbridge_is_not_used_when_another_provider_is_chosen(clock) -> None:
+    longbridge = FakeProvider("longbridge", {"NVDA": 136.9})
+    for provider in ("tencent", "yahoo"):
+        source = FakeProvider(provider, {"NVDA": 123.0})
+        engine = build_longbridge(config(NVDA, provider=provider, stream=False), longbridge, source, source, FakeUS())
+        assert engine.refresh(wait=5)[0].price == 123.0
+    assert longbridge.calls == []

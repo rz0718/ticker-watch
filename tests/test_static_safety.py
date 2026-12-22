@@ -9,7 +9,7 @@ def test_source_does_not_contain_forbidden_api_keywords() -> None:
         "cancel_order",
         "modify_order",
         "unlock_trade",
-        "OpenSecTradeContext",
+        "TradeContext",
         "ib_insync",
         "moomoo",
         "futu",
