@@ -1,12 +1,14 @@
 # ticker-watch
 
-`ticker-watch` is a small read-only terminal quote monitor for US stocks, Hong Kong stocks, gold and crypto.
+`ticker-watch` is a small read-only terminal quote monitor for US, Hong Kong and Japanese stocks, gold and crypto.
 
 It keeps a compact price line visible while you work: in tmux, in the Claude Code status line, or as a live table in a spare pane. A background daemon keeps a local cache fresh every few seconds; everything on screen reads that cache.
 
 ![ticker-watch tmux marquee demo](assets/ticker-watch-tmux-demo.gif)
 
 ## Install
+
+Python 3.10 or newer.
 
 ```bash
 pip install -e ".[dev]"
@@ -32,6 +34,7 @@ XAU 3,675.54 ▲0.5% | GSPC 6,974.08 ▲1.2% | NVDA 126.02 ▲2.2% ovn | HSI 21,
 | Asset class | Source | How fresh |
 | --- | --- | --- |
 | Hong Kong stocks and indices | Tencent quote feed, polled every `refresh_seconds` | Live. Yahoo is 15 minutes behind for Hong Kong. |
+| Japanese stocks (`6525.T`) | Yahoo: one poll of its quote endpoint for all of them, every 10s | 15 to 20 minutes behind: neither free source has live Tokyo prices, and Tencent's were older than Yahoo's when checked. |
 | Gold and silver spot (`XAUUSD`, `XAGUSD`), COMEX (`GC=F`, `SI=F`, `HG=F`, `CL=F`) | Tencent quote feed | Updates every few seconds. Yahoo has no spot gold and is 10 minutes behind on COMEX. |
 | US stocks and ETFs | Yahoo only: the streaming socket, plus a poll of its quote endpoint every 10s | Regular session: the stream, tick by tick; the poll supplies the price before the first tick and for a symbol the stream is quiet on. After hours: the poll alone. It gives the overnight price where Yahoo has one, otherwise the last pre- or post-market price, so a symbol shows the same thing after a restart as before it. Tencent is only the fallback for a symbol Yahoo does not answer for. |
 | US indices | Tencent quote feed | Polled every `refresh_seconds`. |
@@ -45,7 +48,7 @@ All three sources are public, need no key and no login. Tencent and Yahoo are no
 
 ```bash
 ticker-watch init [--force]
-ticker-watch once                      # fetch once, print the table
+ticker-watch once                      # print the table once (the daemon's cache if it is fresh)
 ticker-watch watch                     # live table
 ticker-watch status [options]          # one line, from the cache
 ticker-watch add SYMBOL [SYMBOL...]    # --type, --name
@@ -63,13 +66,15 @@ Symbols follow Yahoo's spelling, with a few shortcuts:
 ```bash
 ticker-watch add AAPL MSFT BRK-B       # US
 ticker-watch add 700 9988.HK           # Hong Kong: 700, 0700.HK and 00700.HK are the same
+ticker-watch add 6525.T 285A.T         # Tokyo: Yahoo's .T suffix
+ticker-watch add 6525 --type jp        # the same; a bare number is otherwise a Hong Kong code
 ticker-watch add GOLD SILVER GC=F      # spot gold (XAUUSD), spot silver (XAGUSD), COMEX gold
 ticker-watch add BTC ETH-USD           # crypto
 ticker-watch add HSI HSTECH SPX        # indices: ^HSI, ^HSTECH, ^GSPC, also ^IXIC, ^DJI, ^NDX, ^HSCEI
 ticker-watch add 0700.HK --name Tencent
 ```
 
-The type (`us`, `hk`, `crypto`, `commodity`, `index`) is inferred from the symbol. Pass `--type` to override it; that also turns the shortcuts off, so `ticker-watch add GOLD --type us` adds the US-listed ticker instead of spot gold.
+The type (`us`, `hk`, `jp`, `crypto`, `commodity`, `index`) is inferred from the symbol. Pass `--type` to override it; that also turns the shortcuts off, so `ticker-watch add GOLD --type us` adds the US-listed ticker instead of spot gold.
 
 Presets add a ready-made group and leave symbols you already have alone:
 
@@ -98,8 +103,8 @@ watchlist:
     name: Tencent
 ```
 
-- `provider: auto` uses the routing in the table above. `yahoo` uses only Yahoo (poll plus stream), crypto included. `tencent` uses only the Tencent feed, which has no crypto.
-- Yahoo is never polled more often than every 30 seconds per symbol, whatever `refresh_seconds` says. The stream covers the gap. The after-hours lookup for US symbols is one request for all of them, every 10 seconds.
+- `provider: auto` uses the routing in the table above. `yahoo` uses only Yahoo (poll plus stream), crypto included. `tencent` uses only the Tencent feed, which is not wired up for crypto or Japanese stocks.
+- Yahoo is never polled more often than every 30 seconds per symbol, whatever `refresh_seconds` says. The stream covers the gap. In `auto` mode, US stocks, Japanese stocks and crypto also get a poll of Yahoo's quote endpoint: one request for all symbols of a kind, every 10 seconds (or `refresh_seconds`, if that is longer), in every session.
 - The daemon re-reads the config every cycle, so `add`, `remove`, `preset` and `config` take effect without a restart.
 
 A config written by 0.1 keeps working as it was (`provider: yahoo`, 60 seconds). To switch it to real-time:
@@ -120,9 +125,11 @@ ticker-watch status --format ansi                    # coloured for a terminal
 ticker-watch status --format tmux                    # coloured for tmux
 ticker-watch status --format hud                     # {"label": "..."} for claude-hud
 ticker-watch status --format json                    # the whole cache
+ticker-watch status --max-symbols 4 --rotate --rotate-seconds 10   # slower rotation
+ticker-watch status --marquee --marquee-step 2       # faster scrolling
 ```
 
-If the cache is older than it should be (the daemon stopped), the line starts with `STALE`. `--no-show-stale` hides that.
+If the cache is older than it should be (2.5 × `refresh_seconds`, at least 30 seconds: usually the daemon stopped), the line starts with `STALE`. `--no-show-stale` hides that.
 
 ### tmux
 
@@ -198,6 +205,15 @@ The foreground loop is `ticker-watch daemon run`. The log is `~/.cache/ticker-wa
 - Daemon log: `~/.cache/ticker-watch/ticker-watch.log`
 
 `TICKER_WATCH_CONFIG_DIR` and `TICKER_WATCH_CACHE_DIR` override the two directories.
+
+## Development
+
+```bash
+pip install -e ".[dev]"
+pytest                          # Yahoo's quote endpoint and Coinbase are stubbed out
+```
+
+The Orca plugin has its own tests and checks; see [orca-plugin/README.md](orca-plugin/README.md#develop).
 
 ## Safety
 

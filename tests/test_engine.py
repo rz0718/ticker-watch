@@ -662,3 +662,38 @@ def test_close_stops_coinbase_too(clock) -> None:
     engine.close()
 
     assert coinbase[0].stopped
+
+
+KOKUSAI = item("6525.T", "jp")
+
+
+def test_tokyo_stocks_are_served_by_the_quote_poll(clock) -> None:
+    tencent = FakeProvider("tencent", {"0700.HK": 340.2})
+    per_symbol = FakeProvider("yfinance")
+    poll = FakeUS({"6525.T": (5031.0, None, T0)})
+    streams: list[FakeStream] = []
+    engine = build(config(TENCENT, KOKUSAI), tencent, per_symbol, streams, us=poll)
+
+    quote = by_symbol(engine.refresh(wait=5))["6525.T"]
+
+    assert (quote.price, quote.source) == (5031.0, "yfinance")
+    assert poll.calls == [["6525.T"]]
+    assert tencent.calls == [["0700.HK"]]
+    assert per_symbol.calls == []
+    # Neither streaming socket is opened for it.
+    assert streams == []
+    assert "yfinance-jp[6525.T]@10s" in engine.describe()
+
+
+def test_tokyo_stocks_fall_back_to_the_per_symbol_poll(clock) -> None:
+    tencent = FakeProvider("tencent")
+    per_symbol = FakeProvider("yfinance", {"6525.T": 5031.0})
+    engine = build(config(KOKUSAI), tencent, per_symbol, us=FakeUS())
+
+    engine.refresh(wait=5)
+    clock.now += 5
+    quote = by_symbol(engine.refresh(wait=5))["6525.T"]
+
+    assert per_symbol.calls == [["6525.T"]]
+    assert tencent.calls == []
+    assert (quote.price, quote.error) == (5031.0, None)

@@ -22,7 +22,7 @@ from ticker_watch.render import STATUS_FORMATS, render_compact_status, render_qu
 # The engine, providers and daemon are imported inside the commands that need
 # them: `status` runs once a second from a status bar and must start fast.
 
-app = typer.Typer(help="Real-time terminal quote monitor for US, Hong Kong, gold and crypto.")
+app = typer.Typer(help="Real-time terminal quote monitor for US, Hong Kong and Japan stocks, gold and crypto.")
 daemon_app = typer.Typer(help="Manage the background cache refresh process.")
 console = Console()
 
@@ -282,7 +282,7 @@ def daemon_status_command() -> None:
 def add_command(
     symbols: Annotated[
         list[str],
-        typer.Argument(help="One or more symbols, e.g. AAPL 700 GOLD BTC ^HSI."),
+        typer.Argument(help="One or more symbols, e.g. AAPL 700 6525.T GOLD BTC ^HSI."),
     ],
     instrument_type: Annotated[
         str | None,
@@ -305,6 +305,8 @@ def add_command(
     overnight = _overnight_coverage([item.symbol for item in instruments if item.type == "us"])
     for item in instruments:
         note = _OVERNIGHT_NOTES.get(overnight.get(item.symbol, "skip"), "")
+        if item.type == "jp":
+            note = " · prices are 15 to 20 minutes behind"
         console.print(f"Added {item.symbol} ({item.type}){note}", highlight=False)
 
 

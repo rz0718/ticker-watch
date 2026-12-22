@@ -14,9 +14,11 @@ try:
 
     NEW_YORK = ZoneInfo("America/New_York")
     HONG_KONG = ZoneInfo("Asia/Hong_Kong")
+    TOKYO = ZoneInfo("Asia/Tokyo")
 except Exception:  # pragma: no cover - only without a tz database
     NEW_YORK = None
     HONG_KONG = None
+    TOKYO = None
 
 _COMMODITY_QUIET = timedelta(minutes=30)
 
@@ -72,6 +74,23 @@ def hk_session(moment: datetime) -> str:
     return "CLOSED"
 
 
+def jp_session(moment: datetime) -> str:
+    """``OPEN``, ``LUNCH`` or ``CLOSED`` for the Tokyo exchange (holidays ignored)."""
+    if TOKYO is None:
+        return "CLOSED"
+    local = _aware(moment).astimezone(TOKYO)
+    if local.weekday() >= 5:
+        return "CLOSED"
+    clock = local.time()
+    if time(9, 0) <= clock < time(11, 30):
+        return "OPEN"
+    if time(11, 30) <= clock < time(12, 30):
+        return "LUNCH"
+    if time(12, 30) <= clock < time(15, 30):
+        return "OPEN"
+    return "CLOSED"
+
+
 def market_state(
     symbol: str,
     instrument_type: str,
@@ -91,12 +110,15 @@ def market_state(
         return "OPEN" if _aware(now) - _aware(quote_time) <= _COMMODITY_QUIET else "CLOSED"
     if market == "hk":
         state, zone = hk_session(now), HONG_KONG
+    elif market == "jp":
+        state, zone = jp_session(now), TOKYO
     elif market == "us":
         state, zone = us_session(now), NEW_YORK
     else:
         return None
     if state == "OPEN" and quote_time is not None and zone is not None:
-        # Exchange hours say open but the last print is from another day: a holiday.
+        # Exchange hours say open but the last print is from another day: a holiday
+        # (or, for Tokyo, the first minutes before the delayed feed has a print from today).
         if _aware(quote_time).astimezone(zone).date() != _aware(now).astimezone(zone).date():
             return "CLOSED"
     return state
