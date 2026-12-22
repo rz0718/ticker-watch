@@ -4,8 +4,8 @@ from datetime import datetime, timezone
 
 import pytest
 
-from ticker_watch.sessions import hk_session, market_state, us_extended_session, us_session
-from ticker_watch.symbols import compact_label, normalize_symbol
+from ticker_watch.sessions import hk_session, jp_session, market_state, us_extended_session, us_session
+from ticker_watch.symbols import compact_label, infer_instrument_type, normalize_symbol
 
 
 def utc(*args: int) -> datetime:
@@ -44,6 +44,37 @@ def test_hk_session(moment: datetime, expected: str) -> None:
     assert hk_session(moment) == expected
 
 
+@pytest.mark.parametrize(
+    ("moment", "expected"),
+    [
+        (utc(2026, 12, 16, 23, 59), "CLOSED"),  # Thursday 08:59 Tokyo
+        (utc(2026, 12, 17, 0, 0), "OPEN"),
+        (utc(2026, 12, 17, 2, 30), "LUNCH"),
+        (utc(2026, 12, 17, 3, 30), "OPEN"),
+        (utc(2026, 12, 17, 6, 29), "OPEN"),
+        (utc(2026, 12, 17, 6, 30), "CLOSED"),
+        (utc(2026, 12, 20, 1, 0), "CLOSED"),  # Sunday
+    ],
+)
+def test_jp_session(moment: datetime, expected: str) -> None:
+    assert jp_session(moment) == expected
+
+
+def test_market_state_follows_tokyo_hours_for_japanese_stocks() -> None:
+    now = utc(2026, 12, 17, 1, 0)  # 10:00 Tokyo; Hong Kong and New York are closed
+
+    assert market_state("6525.T", "jp", now=now, quote_time=utc(2026, 12, 17, 0, 45)) == "OPEN"
+    assert market_state("6525.T", "jp", now=now, quote_time=utc(2026, 12, 16, 6, 30)) == "CLOSED"
+
+
+@pytest.mark.parametrize(
+    ("symbol", "expected"),
+    [("6525.T", "jp"), ("285a.t", "jp"), ("6525", "hk"), ("6525.HK", "hk"), ("AAPL", "us"), ("ABC.T", "us")],
+)
+def test_infer_type_by_exchange(symbol: str, expected: str) -> None:
+    assert infer_instrument_type(symbol) == expected
+
+
 def test_market_state_treats_open_hours_without_todays_print_as_holiday() -> None:
     now = utc(2026, 12, 25, 3, 0)  # Friday 11:00 Hong Kong, Christmas Day
     last_print = utc(2026, 12, 24, 4, 0)
@@ -79,6 +110,10 @@ def test_market_state_by_asset_class() -> None:
         ("80700", "hk", "80700.HK"),
         (" nvda ", None, "NVDA"),
         ("700", "us", "700"),
+        ("6525", None, "6525.HK"),
+        ("6525", "jp", "6525.T"),
+        ("6525.t", None, "6525.T"),
+        ("285a", "jp", "285A.T"),
     ],
 )
 def test_normalize_symbol(typed: str, type_: str | None, expected: str) -> None:

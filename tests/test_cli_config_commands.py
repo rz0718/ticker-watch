@@ -187,3 +187,13 @@ def test_add_still_works_when_the_overnight_check_fails(runner: CliRunner, isola
     assert result.exit_code == 0
     assert "Added GOOGL (us)" in result.output.splitlines()
     assert "GOOGL" in runner.invoke(app, ["list"]).output
+
+
+def test_add_japanese_stocks_says_they_are_delayed(runner: CliRunner, isolated_paths) -> None:
+    assert runner.invoke(app, ["init"]).exit_code == 0
+
+    assert "Added 6525.T (jp) · prices are 15 to 20 minutes behind" in runner.invoke(app, ["add", "6525.T"]).output
+    assert "Added 7203.T (jp)" in runner.invoke(app, ["add", "7203", "--type", "jp"]).output
+
+    added = {item.symbol: item.type for item in load_config().watchlist}
+    assert (added["6525.T"], added["7203.T"]) == ("jp", "jp")

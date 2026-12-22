@@ -53,9 +53,10 @@ export const TYPE_TITLES: Record<string, string> = {
   index: 'Indices',
   us: 'US',
   hk: 'Hong Kong',
+  jp: 'Japan',
   crypto: 'Crypto'
 }
-export const TYPE_ORDER = ['commodity', 'index', 'us', 'hk', 'crypto']
+export const TYPE_ORDER = ['commodity', 'index', 'us', 'hk', 'jp', 'crypto']
 
 function time(value: unknown): number | null {
   if (typeof value !== 'string') return null

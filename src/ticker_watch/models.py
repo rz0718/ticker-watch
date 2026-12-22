@@ -3,10 +3,10 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-InstrumentType = Literal["us", "hk", "crypto", "commodity", "index"]
+InstrumentType = Literal["us", "hk", "jp", "crypto", "commodity", "index"]
 ProviderName = Literal["auto", "yahoo", "tencent"]
 
-INSTRUMENT_TYPES: tuple[str, ...] = ("us", "hk", "crypto", "commodity", "index")
+INSTRUMENT_TYPES: tuple[str, ...] = ("us", "hk", "jp", "crypto", "commodity", "index")
 PROVIDER_NAMES: tuple[str, ...] = ("auto", "yahoo", "tencent")
 
 # Trading session a price belongs to. None means the regular session.

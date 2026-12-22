@@ -16,8 +16,10 @@ Routing in ``auto`` mode:
   only shown for a coin Coinbase does not list, or while Coinbase has been
   silent for coinbase_stream.SERVE_SECONDS. Both measure the change from the
   price 24 hours earlier, so a handover does not move the baseline.
-* Anything a source cannot serve falls back: Tencent and the crypto quote poll
-  to Yahoo's per-symbol poll (no more often than YAHOO_MIN_POLL_SECONDS), the
+* Tokyo stocks come from Yahoo's quote endpoint as well, one request for all of
+  them. Yahoo is about 15 minutes behind for Tokyo; Tencent's rows are older still.
+* Anything a source cannot serve falls back: Tencent and the crypto and Tokyo
+  quote polls to Yahoo's per-symbol poll (no more often than YAHOO_MIN_POLL_SECONDS), the
   US quote poll to Tencent.
 
 The newest price wins, judged by the time the source stamped on it. A failed
@@ -315,9 +317,12 @@ class QuoteEngine:
         quote_poll = factories.get("yahoo_quotes")
         us = [item for item in watchlist if item.type in _YAHOO_US_TYPES] if quote_poll else []
         crypto = [item for item in watchlist if item.type == "crypto"] if quote_poll else []
+        japan = [item for item in watchlist if item.type == "jp"] if quote_poll else []
         realtime = [item for item in watchlist if item.type in _TENCENT_TYPES and item not in us]
         rest = [
-            item for item in watchlist if item.type not in _TENCENT_TYPES and item not in crypto
+            item
+            for item in watchlist
+            if item.type not in _TENCENT_TYPES and item not in crypto and item not in japan
         ]
         yahoo = _Route("yfinance", factories["yahoo"], yahoo_interval, rest)
         tencent = _Route("tencent", factories["tencent"], refresh, realtime, fallback=yahoo)
@@ -331,6 +336,8 @@ class QuoteEngine:
                 routes.append(
                     _Route(yahoo.name, quote_poll, interval, crypto, fallback=yahoo, note="-crypto")
                 )
+            if japan:
+                routes.append(_Route(yahoo.name, quote_poll, interval, japan, fallback=yahoo, note="-jp"))
         return routes
 
     def _launch(self, route: _Route, now: float) -> None:

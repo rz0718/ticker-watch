@@ -123,8 +123,17 @@ test('groups quotes by asset class in a fixed order', () => {
   )
 })
 
+test('Japanese stocks get their own group after Hong Kong', () => {
+  const snapshot = fresh()
+  snapshot.quotes.push({ ...snapshot.quotes[4], symbol: '6525.T', type: 'jp' })
+  assert.deepEqual(
+    grouped(snapshot).map((group) => group.title),
+    ['Gold and commodities', 'Indices', 'US', 'Hong Kong', 'Japan', 'Crypto']
+  )
+})
+
 test('symbols are checked before they reach the command line', () => {
-  for (const good of ['AAPL', '700', '0700.HK', 'BTC-USD', '^HSI', 'GC=F', 'BRK-B', ' gold ']) {
+  for (const good of ['AAPL', '700', '0700.HK', '6525.T', 'BTC-USD', '^HSI', 'GC=F', 'BRK-B', ' gold ']) {
     assert.equal(isValidSymbol(good), true, good)
   }
   for (const bad of ['', '--force', 'AAPL; rm -rf ~', '$(id)', 'A'.repeat(21), '-rf']) {

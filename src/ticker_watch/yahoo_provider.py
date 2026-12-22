@@ -339,7 +339,7 @@ class YahooExtendedHours:
 
 
 class YahooQuotePoll(YahooExtendedHours):
-    """US stocks, ETFs and crypto from Yahoo's quote endpoint: one request for all symbols.
+    """US stocks, ETFs, Tokyo stocks and crypto from Yahoo's quote endpoint: one request for all symbols.
 
     Each symbol gets its newest print. For a US symbol that is the regular-session
     price during the day, and after hours the overnight price where Yahoo has one,
