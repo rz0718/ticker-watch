@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 import pytest
 from typer.testing import CliRunner
 
 from ticker_watch.cli import app
 from ticker_watch.config import load_config
+from ticker_watch.models import Quote
 
 
 @pytest.fixture()
@@ -164,12 +167,12 @@ def test_add_reports_whether_a_us_symbol_has_overnight_prices(runner: CliRunner,
 
     assert result.exit_code == 0
     lines = result.output.splitlines()
-    assert "Added NVDA (us) · overnight: yes" in lines
-    assert "Added SOXL (us) · overnight: no, shows the post-market close" in lines
-    assert "Added AAPL (us) · overnight: unknown until the US overnight session" in lines
+    assert "Added NVDA (us) · 10.00 · overnight: yes" in lines
+    assert "Added SOXL (us) · 10.00 · overnight: no, shows the post-market close" in lines
+    assert "Added AAPL (us) · 10.00 · overnight: unknown until the US overnight session" in lines
     # No answer for MSFT, and a Hong Kong stock is never asked about.
-    assert "Added MSFT (us)" in lines
-    assert "Added 0700.HK (hk)" in lines
+    assert "Added MSFT (us) · 10.00" in lines
+    assert "Added 0700.HK (hk) · 10.00" in lines
     assert asked == [["NVDA", "SOXL", "AAPL", "MSFT"]]
 
 
@@ -185,15 +188,68 @@ def test_add_still_works_when_the_overnight_check_fails(runner: CliRunner, isola
     result = runner.invoke(app, ["add", "GOOGL"])
 
     assert result.exit_code == 0
-    assert "Added GOOGL (us)" in result.output.splitlines()
+    assert "Added GOOGL (us) · 10.00" in result.output.splitlines()
     assert "GOOGL" in runner.invoke(app, ["list"]).output
 
 
 def test_add_japanese_stocks_says_they_are_delayed(runner: CliRunner, isolated_paths) -> None:
     assert runner.invoke(app, ["init"]).exit_code == 0
 
-    assert "Added 6525.T (jp) · prices are 15 to 20 minutes behind" in runner.invoke(app, ["add", "6525.T"]).output
+    assert "Added 6525.T (jp) · 10.00 · prices are 15 to 20 minutes behind" in runner.invoke(app, ["add", "6525.T"]).output
     assert "Added 7203.T (jp)" in runner.invoke(app, ["add", "7203", "--type", "jp"]).output
 
     added = {item.symbol: item.type for item in load_config().watchlist}
     assert (added["6525.T"], added["7203.T"]) == ("jp", "jp")
+
+
+def answers(monkeypatch, replies: dict[str, Quote | None]) -> None:
+    from ticker_watch import check
+
+    monkeypatch.setattr(check, "check_instruments", lambda config, items: {i.symbol: replies[i.symbol] for i in items})
+
+
+def reply(symbol: str, **fields) -> Quote:
+    return Quote(symbol=symbol, type="us", updated_at=datetime.now(timezone.utc), **fields)
+
+
+def test_add_refuses_a_symbol_nobody_has_a_price_for(runner: CliRunner, isolated_paths, monkeypatch) -> None:
+    answers(
+        monkeypatch,
+        {
+            "MSFT": reply("MSFT", name="Microsoft", price=512.3),
+            "6525.TESJ": reply("6525.TESJ", error="No data returned"),
+        },
+    )
+    runner.invoke(app, ["init"])
+
+    result = runner.invoke(app, ["add", "6525.TESJ", "MSFT"])
+
+    assert result.exit_code == 1
+    lines = result.output.splitlines()
+    assert "Added MSFT (us) · Microsoft 512.30" in lines
+    # The Orca panel shows the last line.
+    assert lines[-1].startswith("ticker-watch: no price found for 6525.TESJ, not added")
+    symbols = [item.symbol for item in load_config().watchlist]
+    assert "MSFT" in symbols and "6525.TESJ" not in symbols
+
+
+def test_add_force_skips_the_check(runner: CliRunner, isolated_paths, monkeypatch) -> None:
+    answers(monkeypatch, {})
+    runner.invoke(app, ["init"])
+
+    result = runner.invoke(app, ["add", "NEWIPO", "--force"])
+
+    assert result.exit_code == 0
+    assert result.output.splitlines() == ["Added NEWIPO (us)"]
+    assert "NEWIPO" in [item.symbol for item in load_config().watchlist]
+
+
+def test_add_goes_ahead_when_the_check_cannot_be_made(runner: CliRunner, isolated_paths, monkeypatch) -> None:
+    answers(monkeypatch, {"MSFT": None})
+    runner.invoke(app, ["init"])
+
+    result = runner.invoke(app, ["add", "MSFT"])
+
+    assert result.exit_code == 0
+    assert result.output.splitlines() == ["Added MSFT (us) · could not be checked, no source answered"]
+    assert "MSFT" in [item.symbol for item in load_config().watchlist]

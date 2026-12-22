@@ -65,12 +65,13 @@ ticker-watch init [--force]
 ticker-watch once                      # print the table once (the daemon's cache if it is fresh)
 ticker-watch watch                     # live table
 ticker-watch status [options]          # one line, from the cache
-ticker-watch add SYMBOL [SYMBOL...]    # --type, --name
+ticker-watch add SYMBOL [SYMBOL...]    # --type, --name, --force
 ticker-watch remove SYMBOL
 ticker-watch preset [gold|us|hk|crypto|all]
 ticker-watch list
 ticker-watch config [--provider auto|yahoo|tencent] [--refresh N] [--stream/--no-stream]
 ticker-watch daemon start|stop|restart|status
+ticker-watch daemon install|uninstall  # start at login (macOS)
 ```
 
 ## Symbols
@@ -89,6 +90,8 @@ ticker-watch add 0700.HK --name Tencent
 ```
 
 The type (`us`, `hk`, `jp`, `crypto`, `commodity`, `index`) is inferred from the symbol. Pass `--type` to override it; that also turns the shortcuts off, so `ticker-watch add GOLD --type us` adds the US-listed ticker instead of spot gold.
+
+`add` looks each symbol up first and shows its name and price. A symbol no source has a price for is not added, so a typo does not end up on the watchlist; `--force` adds it anyway. If the sources cannot be reached, the symbol is added unchecked.
 
 Presets add a ready-made group and leave symbols you already have alone:
 
@@ -209,6 +212,8 @@ ticker-watch daemon status
 ticker-watch daemon restart
 ticker-watch daemon stop
 ```
+
+On macOS, `ticker-watch daemon install` makes the daemon start at every login and come back if it dies, through a LaunchAgent (`~/Library/LaunchAgents/com.ticker-watch.daemon.plist`). `daemon stop` then stops it until `daemon start` or the next login, and `daemon uninstall` undoes the install and leaves the daemon running. Run `install` again if you move ticker-watch to another Python.
 
 The foreground loop is `ticker-watch daemon run`. The log is `~/.cache/ticker-watch/ticker-watch.log`; it records source changes and errors, not every refresh, and rotates at 512 KB.
 

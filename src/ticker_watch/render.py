@@ -94,7 +94,7 @@ def render_quotes_table(cache: QuoteCache) -> Any:
             quote.symbol,
             quote.name or quote.symbol,
             quote.type,
-            _format_price(quote.price),
+            format_price(quote.price),
             _format_change(quote.change),
             _format_percent(quote.change_percent, signed=True),
             quote.currency or "-",
@@ -178,7 +178,7 @@ def _compact_segment(quote: Quote, cache: QuoteCache, *, names: bool) -> Segment
     if quote.error or quote.price is None:
         return (f"{label} ERR", "warn")
 
-    price = _format_price(quote.price)
+    price = format_price(quote.price)
     if _is_lagging(quote, cache):
         price += "?"
     tag = _SESSION_TAGS.get(quote.session or "")
@@ -202,7 +202,7 @@ def _is_lagging(quote: Quote, cache: QuoteCache) -> bool:
     return (_aware(cache.updated_at) - _aware(quote.updated_at)).total_seconds() > threshold
 
 
-def _format_price(value: float | None) -> str:
+def format_price(value: float | None) -> str:
     if value is None:
         return "-"
     magnitude = abs(value)

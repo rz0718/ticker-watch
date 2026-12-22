@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from datetime import datetime, timezone
 
 from ticker_watch.models import InstrumentConfig
-from ticker_watch.yahoo_stream import YahooStream, tick_to_quote
+from ticker_watch.yahoo_stream import YahooStream, quiet_keepalive, tick_to_quote
 
 NOW = datetime(2026, 12, 17, 3, 0, tzinfo=timezone.utc)
 NVDA = InstrumentConfig(symbol="NVDA", type="us", name="NVIDIA")
@@ -191,3 +192,13 @@ def test_stop_does_not_wait_for_a_slow_close() -> None:
     stream.stop()
 
     assert time.monotonic() - started < 0.5
+
+
+def test_keepalive_tracebacks_are_dropped_and_other_websocket_errors_kept(caplog) -> None:
+    logger = logging.getLogger("websockets.client")
+    quiet_keepalive()
+
+    logger.error("keepalive ping failed", exc_info=True)
+    logger.error("unexpected internal error")
+
+    assert [record.getMessage() for record in caplog.records] == ["unexpected internal error"]

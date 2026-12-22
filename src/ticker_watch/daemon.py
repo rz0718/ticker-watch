@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
+from ticker_watch import autostart
 from ticker_watch.app import build_cache
 from ticker_watch.cache import (
     CacheNotFoundError,
@@ -32,6 +33,8 @@ FIRST_CYCLE_WAIT_SECONDS = 20.0
 MAX_CYCLE_WAIT_SECONDS = 5.0
 DEFAULT_REFRESH_SECONDS = 5
 LOG_MAX_BYTES = 512 * 1024
+# How long launchd gets to bring the daemon up.
+AUTOSTART_WAIT_SECONDS = 10.0
 
 
 @dataclass(frozen=True)
@@ -119,6 +122,10 @@ def start_daemon() -> tuple[int, bool]:
     if existing_pid and is_daemon_process(existing_pid):
         return existing_pid, False
 
+    if autostart.is_installed():
+        autostart.load()
+        return _wait_for_daemon(AUTOSTART_WAIT_SECONDS), True
+
     cache_dir_path().mkdir(parents=True, exist_ok=True)
     command = [sys.executable, "-m", "ticker_watch.cli", "daemon", "run"]
     with log_file_path().open("a", encoding="utf-8") as log_file:
@@ -133,13 +140,52 @@ def start_daemon() -> tuple[int, bool]:
     return process.pid, True
 
 
+def claim_pid_file() -> None:
+    """Called by `daemon run`: launchd starts it directly, so nobody else records its PID."""
+    pid = read_pid()
+    if pid is None or pid == os.getpid() or not is_daemon_process(pid):
+        write_pid(os.getpid())
+
+
+def install_autostart() -> int:
+    """Start the daemon at every login, beginning now. Returns its PID."""
+    autostart.unload()
+    stop_daemon()
+    autostart.write_plist()
+    try:
+        return start_daemon()[0]
+    except autostart.AutostartError:
+        # Without this, `daemon start` would keep going through a launchd that refuses it.
+        autostart.remove_plist()
+        raise
+
+
+def uninstall_autostart() -> int | None:
+    """Stop starting at login. A running daemon keeps going, under its new PID."""
+    was_running = stop_daemon()
+    autostart.remove_plist()
+    return start_daemon()[0] if was_running else None
+
+
+def _wait_for_daemon(timeout_seconds: float) -> int:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        pid = read_pid()
+        if pid and is_daemon_process(pid):
+            return pid
+        time.sleep(0.1)
+    raise autostart.AutostartError(f"the daemon did not start, see {log_file_path()}")
+
+
 def stop_daemon(timeout_seconds: float = 5.0) -> bool:
+    # launchd would restart a daemon that is merely killed.
+    unloaded = autostart.is_installed() and autostart.unload()
     pid = read_pid()
     if pid is None:
-        return False
+        return unloaded
     if not is_daemon_process(pid):
         remove_pid_file()
-        return False
+        return unloaded
 
     os.kill(pid, signal.SIGTERM)
     if not _wait_for_exit(pid, timeout_seconds):
