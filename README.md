@@ -42,7 +42,21 @@ XAU 3,675.54 ▲0.5% | GSPC 6,974.08 ▲1.2% | NVDA 126.02 ▲2.2% ovn | HSI 21,
 
 The newest price wins, judged by the timestamp the source put on it. If a source fails, the last known price stays on screen. A symbol the Tencent feed does not carry falls back to Yahoo automatically.
 
-All three sources are public, need no key and no login. Tencent and Yahoo are not official market-data products, so treat their numbers as indicative.
+These sources are public and need no key and no login. Tencent and Yahoo are not official market-data products, so treat their numbers as indicative.
+
+### Longbridge (optional)
+
+With a [Longbridge](https://open.longbridge.com/docs) account that has OpenAPI enabled, US stocks, Hong Kong stocks and the Hang Seng indices come from Longbridge instead, polled every `refresh_seconds` in every session. It has overnight prices for symbols Yahoo lacks, such as SOXL. The sources above take over for a symbol Longbridge does not answer for, and whenever it is unreachable. Japanese stocks, gold, crypto and US indices do not change.
+
+```bash
+pip install -e ".[longbridge]"
+ticker-watch longbridge login     # approve in the browser; leave account and trading permissions off
+ticker-watch daemon restart
+ticker-watch longbridge status    # is the login working, and until when do the quote packages run
+ticker-watch longbridge logout    # revoke the login and go back to the sources above
+```
+
+There are no API keys to store. The login is a token in `~/.longbridge/openapi/tokens/`, readable only by you and renewed automatically; it lapses after about a month without use. It is only used with `provider: auto`.
 
 ## Commands
 
@@ -217,4 +231,4 @@ The Orca plugin has its own tests and checks; see [orca-plugin/README.md](orca-p
 
 ## Safety
 
-Read-only. No account login, no keys, no broker API, no orders. It makes plain HTTPS requests to Yahoo Finance (through `yfinance`) and to Tencent's public quote endpoint (`qt.gtimg.cn`), and, when `stream` is on, opens one WebSocket to Yahoo's streamer and, for crypto in `auto` mode, one to Coinbase's public feed (`ws-feed.exchange.coinbase.com`).
+Read-only: no orders, and no account data. No login or key is needed; the optional Longbridge login is used for quotes only. It makes plain HTTPS requests to Yahoo Finance (through `yfinance`) and to Tencent's public quote endpoint (`qt.gtimg.cn`), and, when `stream` is on, opens one WebSocket to Yahoo's streamer and, for crypto in `auto` mode, one to Coinbase's public feed (`ws-feed.exchange.coinbase.com`).

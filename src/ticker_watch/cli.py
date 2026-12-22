@@ -24,6 +24,7 @@ from ticker_watch.render import STATUS_FORMATS, render_compact_status, render_qu
 
 app = typer.Typer(help="Real-time terminal quote monitor for US, Hong Kong and Japan stocks, gold and crypto.")
 daemon_app = typer.Typer(help="Manage the background cache refresh process.")
+longbridge_app = typer.Typer(help="Log in to Longbridge, an optional source for US and Hong Kong prices.")
 console = Console()
 
 
@@ -278,6 +279,62 @@ def daemon_status_command() -> None:
         console.print(f"ticker-watch daemon stopped {cache_text}")
 
 
+@longbridge_app.command("login")
+def longbridge_login_command() -> None:
+    """Log in through the browser. Only quotes are used; leave account and trading access off."""
+    from ticker_watch import longbridge_provider
+
+    if not longbridge_provider.is_installed():
+        console.print("ticker-watch: the longbridge package is not installed: pip install longbridge")
+        raise typer.Exit(1)
+
+    def open_url(url: str) -> None:
+        console.print("Approve the login in your browser. Leave account and trading permissions off.")
+        typer.echo(url)
+        typer.launch(url)
+
+    try:
+        longbridge_provider.login(open_url)
+    except Exception as exc:
+        console.print(f"ticker-watch: Longbridge login failed: {exc}", markup=False)
+        raise typer.Exit(1) from exc
+    console.print("Logged in to Longbridge. Run `ticker-watch daemon restart` to start using it.")
+
+
+@longbridge_app.command("status")
+def longbridge_status_command() -> None:
+    """Check the login and list the quote packages of the account."""
+    from ticker_watch import longbridge_provider
+
+    if not longbridge_provider.is_ready():
+        console.print("Longbridge: not logged in, US and Hong Kong prices come from Yahoo and Tencent")
+        return
+    try:
+        packages = longbridge_provider.connect_quotes().quote_package_details()
+    except Exception as exc:
+        console.print(f"Longbridge: {exc}", markup=False)
+        raise typer.Exit(1) from exc
+    console.print("Longbridge: logged in")
+    for package in packages:
+        console.print(
+            f"  {package.name} until {package.end_at:%Y-%m-%d}: {package.description}",
+            markup=False,
+            highlight=False,
+            soft_wrap=True,
+        )
+
+
+@longbridge_app.command("logout")
+def longbridge_logout_command() -> None:
+    """Remove the login from this machine and revoke it at Longbridge."""
+    from ticker_watch import longbridge_provider
+
+    if longbridge_provider.logout():
+        console.print("Logged out of Longbridge. Run `ticker-watch daemon restart` to stop using it.")
+    else:
+        console.print("Longbridge: not logged in")
+
+
 @app.command("add")
 def add_command(
     symbols: Annotated[
@@ -320,7 +377,10 @@ _OVERNIGHT_NOTES = {
 
 def _overnight_coverage(symbols: list[str]) -> dict[str, bool | None]:
     """Ask Yahoo whether it has overnight prices for the US symbols just added."""
-    if not symbols:
+    from ticker_watch import longbridge_provider
+
+    # With Longbridge the prices do not come from Yahoo, so its coverage says nothing.
+    if not symbols or longbridge_provider.is_ready():
         return {}
     try:
         from ticker_watch.yahoo_provider import overnight_coverage
@@ -408,6 +468,7 @@ def _format_cache_state(updated_at, stale) -> str:
 
 
 app.add_typer(daemon_app, name="daemon")
+app.add_typer(longbridge_app, name="longbridge")
 
 
 if __name__ == "__main__":

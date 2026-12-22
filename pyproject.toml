@@ -18,6 +18,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+longbridge = [
+  "longbridge>=5.8",
+]
 dev = [
   "pytest>=8",
 ]
