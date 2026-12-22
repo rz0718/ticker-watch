@@ -736,15 +736,19 @@ Required tests:
 Hard requirements:
 
 ```text
-- No broker API.
-- No account login.
 - No trading.
 - No order placement.
 - No order cancellation.
-- No portfolio access.
-- No API keys required.
-- No secrets stored.
+- No portfolio or account access.
+- No login or API key required: every default source is public.
+- No secrets stored in the config or the repository.
 ```
+
+One opt-in exception: Longbridge, a broker's OpenAPI, may be used for quotes only
+(US and Hong Kong), after the user runs `ticker-watch longbridge login`. The login
+asks for no account or trading permission, only quote calls are made, and its token
+is kept by the Longbridge library outside the config and the repository. Without the
+login nothing changes.
 
 Add grep-style tests or simple static checks to ensure source code does not contain:
 
@@ -753,7 +757,7 @@ place_order
 cancel_order
 modify_order
 unlock_trade
-OpenSecTradeContext
+TradeContext
 ib_insync
 moomoo
 futu
