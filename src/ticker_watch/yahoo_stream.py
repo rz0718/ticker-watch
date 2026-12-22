@@ -169,9 +169,22 @@ def tick_to_quote(item: InstrumentConfig, tick: dict, now: datetime) -> Quote | 
     )
 
 
+def quiet_keepalive() -> None:
+    """Drop the traceback websockets logs from its own thread whenever a connection goes dead.
+
+    Laptop sleep does that several times a day, and the stream reconnects by itself.
+    """
+    logging.getLogger("websockets.client").addFilter(_not_keepalive)
+
+
+def _not_keepalive(record: logging.LogRecord) -> bool:
+    return record.msg != "keepalive ping failed"
+
+
 def _default_socket() -> Any:
     import yfinance as yf
 
+    quiet_keepalive()
     # yfinance's sync client trips a websockets deprecation notice on every send,
     # and logs a full traceback whenever the socket closes, including on purpose.
     # Drops and reconnects are reported by YahooStream itself.

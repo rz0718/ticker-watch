@@ -22,7 +22,7 @@ from typing import Any, Callable
 
 from ticker_watch.models import InstrumentConfig, Quote
 from ticker_watch.sessions import market_state
-from ticker_watch.yahoo_stream import YahooStream
+from ticker_watch.yahoo_stream import YahooStream, quiet_keepalive
 
 SOURCE = "coinbase"
 STREAM_TYPES = ("crypto",)
@@ -128,6 +128,7 @@ class _CoinbaseSocket:
     def __init__(self) -> None:
         from websockets.sync.client import connect
 
+        quiet_keepalive()
         self._ws = connect(URL, open_timeout=10, close_timeout=2)
 
     def subscribe(self, symbols: list[str]) -> None:

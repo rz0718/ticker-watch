@@ -1,5 +1,6 @@
 import time
-from typing import Annotated
+from contextlib import contextmanager
+from typing import Annotated, Iterator
 
 from pydantic import ValidationError
 from rich.console import Console
@@ -231,8 +232,9 @@ def config_command(
 
 @daemon_app.command("run")
 def daemon_run_command() -> None:
-    from ticker_watch.daemon import run_daemon_loop
+    from ticker_watch.daemon import claim_pid_file, run_daemon_loop
 
+    claim_pid_file()
     run_daemon_loop()
 
 
@@ -240,7 +242,8 @@ def daemon_run_command() -> None:
 def daemon_start_command() -> None:
     from ticker_watch.daemon import start_daemon
 
-    pid, started = start_daemon()
+    with _autostart_errors():
+        pid, started = start_daemon()
     if started:
         console.print(f"Started ticker-watch daemon pid={pid}")
     else:
@@ -251,7 +254,8 @@ def daemon_start_command() -> None:
 def daemon_stop_command() -> None:
     from ticker_watch.daemon import stop_daemon
 
-    stopped = stop_daemon()
+    with _autostart_errors():
+        stopped = stop_daemon()
     if stopped:
         console.print("Stopped ticker-watch daemon")
     else:
@@ -262,21 +266,65 @@ def daemon_stop_command() -> None:
 def daemon_restart_command() -> None:
     from ticker_watch.daemon import start_daemon, stop_daemon
 
-    stop_daemon()
-    pid, _ = start_daemon()
+    with _autostart_errors():
+        stop_daemon()
+        pid, _ = start_daemon()
     console.print(f"Started ticker-watch daemon pid={pid}")
+
+
+@daemon_app.command("install")
+def daemon_install_command() -> None:
+    """Start the daemon at login and restart it if it dies (macOS)."""
+    from ticker_watch import autostart
+    from ticker_watch.daemon import install_autostart
+
+    if not autostart.is_supported():
+        console.print("ticker-watch: starting at login is only supported on macOS")
+        raise typer.Exit(1)
+    with _autostart_errors():
+        pid = install_autostart()
+    console.print(f"Started ticker-watch daemon pid={pid}. It will also start at every login.")
+
+
+@daemon_app.command("uninstall")
+def daemon_uninstall_command() -> None:
+    """Stop starting the daemon at login. A running daemon keeps running."""
+    from ticker_watch import autostart
+    from ticker_watch.daemon import uninstall_autostart
+
+    if not autostart.is_installed():
+        console.print("ticker-watch: the daemon is not set to start at login")
+        raise typer.Exit(1)
+    with _autostart_errors():
+        pid = uninstall_autostart()
+    running = f" It is still running, pid={pid}." if pid else ""
+    console.print(f"The daemon no longer starts at login.{running}")
+
+
+@contextmanager
+def _autostart_errors() -> Iterator[None]:
+    from ticker_watch.autostart import AutostartError
+
+    try:
+        yield
+    except AutostartError as exc:
+        console.print(f"ticker-watch: {exc}", markup=False, soft_wrap=True)
+        raise typer.Exit(1) from exc
 
 
 @daemon_app.command("status")
 def daemon_status_command() -> None:
+    from ticker_watch import autostart
     from ticker_watch.daemon import get_daemon_state
 
     state = get_daemon_state()
     cache_text = _format_cache_state(state.cache_updated_at, state.cache_stale)
+    if autostart.is_installed():
+        cache_text += " login=on"
     if state.running:
-        console.print(f"ticker-watch daemon running pid={state.pid} {cache_text}")
+        console.print(f"ticker-watch daemon running pid={state.pid} {cache_text}", soft_wrap=True)
     else:
-        console.print(f"ticker-watch daemon stopped {cache_text}")
+        console.print(f"ticker-watch daemon stopped {cache_text}", soft_wrap=True)
 
 
 @longbridge_app.command("login")
@@ -346,7 +394,9 @@ def add_command(
         typer.Option("--type", help=f"Instrument type: {', '.join(INSTRUMENT_TYPES)}."),
     ] = None,
     name: Annotated[str | None, typer.Option("--name", help="Display name (single symbol only).")] = None,
+    force: Annotated[bool, typer.Option("--force", help="Add without checking that the symbol has a price.")] = False,
 ) -> None:
+    """Add symbols to the watchlist, unless no source has a price for them."""
     if instrument_type is not None and instrument_type not in INSTRUMENT_TYPES:
         console.print(f"ticker-watch: --type must be one of: {', '.join(INSTRUMENT_TYPES)}")
         raise typer.Exit(1)
@@ -354,20 +404,53 @@ def add_command(
         console.print("ticker-watch: --name can only be used with a single symbol")
         raise typer.Exit(1)
     try:
+        config = load_config()
         instruments = [resolve_instrument(symbol, instrument_type, name) for symbol in symbols]
-        add_instruments(instruments)
+        quotes = {} if force else _check_instruments(config, instruments)
+        unknown = [item for item in instruments if (quote := quotes.get(item.symbol)) and quote.error]
+        added = [item for item in instruments if item not in unknown]
+        if added:
+            add_instruments(added)
     except (ConfigNotFoundError, ValidationError) as exc:
         console.print(f"ticker-watch: {exc}")
         raise typer.Exit(1) from exc
-    overnight = _overnight_coverage([item.symbol for item in instruments if item.type == "us"])
-    for item in instruments:
-        note = _OVERNIGHT_NOTES.get(overnight.get(item.symbol, "skip"), "")
+    # Only for symbols that were found: there is no point in asking again while offline.
+    overnight = _overnight_coverage([item.symbol for item in added if item.type == "us" and quotes.get(item.symbol)])
+    for item in added:
+        quote = quotes.get(item.symbol)
+        if quote:
+            note = f" · {_describe(quote)}"
+        else:
+            note = "" if force else " · could not be checked, no source answered"
+        note += _OVERNIGHT_NOTES.get(overnight.get(item.symbol, "skip"), "")
         if item.type == "jp":
-            note = " · prices are 15 to 20 minutes behind"
-        console.print(f"Added {item.symbol} ({item.type}){note}", highlight=False)
+            note += " · prices are 15 to 20 minutes behind"
+        console.print(f"Added {item.symbol} ({item.type}){note}", highlight=False, markup=False, soft_wrap=True)
+    if unknown:
+        # Last, because the Orca panel shows the last line.
+        console.print(
+            f"ticker-watch: no price found for {', '.join(item.symbol for item in unknown)}, not added"
+            " (--force adds it anyway)",
+            highlight=False,
+            markup=False,
+            soft_wrap=True,
+        )
+        raise typer.Exit(1)
 
 
-# Kept short: the console wraps at 80 columns.
+def _check_instruments(config, instruments):
+    from ticker_watch.check import check_instruments
+
+    return check_instruments(config, instruments)
+
+
+def _describe(quote) -> str:
+    from ticker_watch.render import format_price
+
+    price = format_price(quote.price)
+    return f"{quote.name} {price}" if quote.name and quote.name != quote.symbol else price
+
+
 _OVERNIGHT_NOTES = {
     True: " · overnight: yes",
     False: " · overnight: no, shows the post-market close",
