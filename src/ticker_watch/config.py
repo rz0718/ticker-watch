@@ -101,7 +101,15 @@ def load_config(path: Path | None = None) -> AppConfig:
         raise ConfigNotFoundError(f"Config not found: {config_path}")
     with config_path.open("r", encoding="utf-8") as file:
         data = yaml.safe_load(file) or {}
-    return AppConfig.model_validate(data)
+    config = AppConfig.model_validate(data)
+    # Before Japan had its own type, a Tokyo symbol (6525.T) was saved as "us".
+    watchlist = [
+        item.model_copy(update={"type": "jp"})
+        if item.type == "us" and infer_instrument_type(item.symbol) == "jp"
+        else item
+        for item in config.watchlist
+    ]
+    return config.model_copy(update={"watchlist": watchlist})
 
 
 def save_config(config: AppConfig, path: Path | None = None) -> Path:
