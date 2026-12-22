@@ -57,6 +57,21 @@ def test_config_written_by_previous_version_still_loads(isolated_config) -> None
     assert config.stream is True
 
 
+def test_tokyo_symbol_saved_as_us_loads_as_japan(isolated_config) -> None:
+    path = config_file_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "watchlist:\n"
+        "- symbol: 6525.T\n  type: us\n  name: 6525.T\n"
+        "- symbol: NVDA\n  type: us\n  name: NVIDIA\n",
+        encoding="utf-8",
+    )
+
+    config = load_config()
+
+    assert [(item.symbol, item.type) for item in config.watchlist] == [("6525.T", "jp"), ("NVDA", "us")]
+
+
 def test_config_load_save_round_trip(isolated_config) -> None:
     config = AppConfig(
         refresh_seconds=45,
