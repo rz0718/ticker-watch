@@ -22,6 +22,19 @@ except Exception:  # pragma: no cover - only without a tz database
 
 _COMMODITY_QUIET = timedelta(minutes=30)
 
+# When each market shuts on Friday, and when it is back: (days after that Friday, time), all
+# in the market's own zone. The Friday times leave room for the last prints to arrive.
+_WEEKENDS = {
+    # The post-market session ends at 20:00; the overnight one starts at 20:00 on Sunday.
+    "us": (NEW_YORK, time(20, 5), (2, time(20, 0))),
+    # Up to the pre-opening auction.
+    "hk": (HONG_KONG, time(16, 15), (3, time(9, 0))),
+    # Closes at 15:30, on a feed up to 20 minutes behind.
+    "jp": (TOKYO, time(16, 0), (3, time(9, 0))),
+    # COMEX closes at 17:00 and is back at 18:00 on Sunday, spot dealers up to an hour earlier.
+    "commodity": (NEW_YORK, time(17, 5), (2, time(17, 0))),
+}
+
 
 def us_session(moment: datetime) -> str:
     """``PRE``, ``OPEN``, ``POST`` or ``CLOSED`` for US equities at ``moment`` (holidays ignored)."""
@@ -89,6 +102,21 @@ def jp_session(moment: datetime) -> str:
     if time(12, 30) <= clock < time(15, 30):
         return "OPEN"
     return "CLOSED"
+
+
+def weekend_start(symbol: str, instrument_type: str, now: datetime) -> datetime | None:
+    """When the weekend closure ``now`` falls in began, or None while the market may trade.
+
+    Always None for crypto, which has no weekend.
+    """
+    zone, closes, (days, reopens) = _WEEKENDS.get(market_of(symbol, instrument_type), (None, None, (0, None)))
+    if zone is None:
+        return None
+    local = _aware(now).astimezone(zone)
+    friday = local.date() - timedelta(days=(local.weekday() - 4) % 7)
+    start = datetime.combine(friday, closes, zone)
+    end = datetime.combine(friday + timedelta(days=days), reopens, zone)
+    return start if start <= local < end else None
 
 
 def market_state(

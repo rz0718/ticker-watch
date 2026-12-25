@@ -86,6 +86,8 @@ def render_quotes_table(cache: QuoteCache) -> Any:
             state = f"{state} ({_SESSION_TAGS.get(quote.session, quote.session)})"
         if quote.error:
             status = "ERR"
+        elif quote.paused:
+            status = "PAUSED"
         elif _is_lagging(quote, cache):
             status = "LAG"
         else:
@@ -196,7 +198,7 @@ def _compact_segment(quote: Quote, cache: QuoteCache, *, names: bool) -> Segment
 
 
 def _is_lagging(quote: Quote, cache: QuoteCache) -> bool:
-    if quote.error:
+    if quote.error or quote.paused:
         return False
     threshold = max(LAG_MIN_SECONDS, cache.refresh_seconds * LAG_REFRESH_MULTIPLE)
     return (_aware(cache.updated_at) - _aware(quote.updated_at)).total_seconds() > threshold

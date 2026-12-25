@@ -18,6 +18,8 @@ export type Quote = {
   updatedAt: number
   source: string
   error: string | null
+  /** True while its market is shut for the weekend and the daemon does not ask for it. */
+  paused: boolean
 }
 
 export type SnapshotState = 'ok' | 'stale' | 'missing' | 'unreadable'
@@ -106,7 +108,8 @@ export function parseCache(text: string, nowMs: number): Snapshot {
       quoteTime: time(item.quote_time),
       updatedAt: time(item.updated_at) ?? updatedAt,
       source: str(item.source) ?? '',
-      error: str(item.error)
+      error: str(item.error),
+      paused: item.paused === true
     })
   }
   const snapshot: Snapshot = {
@@ -127,7 +130,7 @@ export function isStale(snapshot: Snapshot, nowMs: number): boolean {
 
 /** True when one symbol stopped updating while the rest of the cache moves on. */
 export function isLagging(quote: Quote, snapshot: Snapshot): boolean {
-  if (quote.error) return false
+  if (quote.error || quote.paused) return false
   return snapshot.updatedAt - quote.updatedAt > Math.max(LAG_MIN_MS, snapshot.refreshSeconds * 6000)
 }
 

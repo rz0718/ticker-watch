@@ -2,6 +2,7 @@ import { assert, test } from 'orca/testing'
 import {
   formatPrice,
   grouped,
+  isLagging,
   isValidSymbol,
   parseCache,
   statusSlots,
@@ -48,6 +49,18 @@ test('garbage is reported, not thrown', () => {
   assert.equal(parseCache('{truncated', NOW).state, 'unreadable')
   assert.equal(parseCache('[]', NOW).state, 'unreadable')
   assert.equal(parseCache('{"updated_at":"nope","quotes":[]}', NOW).state, 'unreadable')
+})
+
+test('a quote paused for the weekend is not lagging', () => {
+  const cache = JSON.parse(sampleCache(new Date(NOW)))
+  cache.quotes[0].updated_at = new Date(NOW - 3_600_000).toISOString()
+  const lagging = () => {
+    const snapshot = parseCache(JSON.stringify(cache), NOW)
+    return isLagging(snapshot.quotes[0]!, snapshot)
+  }
+  assert.equal(lagging(), true)
+  cache.quotes[0].paused = true
+  assert.equal(lagging(), false)
 })
 
 test('a cache the daemon stopped rewriting is stale', () => {

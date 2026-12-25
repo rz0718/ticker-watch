@@ -69,7 +69,7 @@ ticker-watch add SYMBOL [SYMBOL...]    # --type, --name, --force
 ticker-watch remove SYMBOL
 ticker-watch preset [gold|us|hk|crypto|all]
 ticker-watch list
-ticker-watch config [--provider auto|yahoo|tencent] [--refresh N] [--stream/--no-stream]
+ticker-watch config [--provider auto|yahoo|tencent] [--refresh N] [--stream/--no-stream] [--weekend-pause/--no-weekend-pause]
 ticker-watch daemon start|stop|restart|status
 ticker-watch daemon install|uninstall  # start at login (macOS)
 ```
@@ -108,6 +108,7 @@ ticker-watch preset gold hk    # add two of them
 refresh_seconds: 5      # how often the cache is rewritten (minimum 1)
 provider: auto          # auto | yahoo | tencent
 stream: true            # overlay streaming ticks (Yahoo; Coinbase for crypto)
+weekend_pause: true     # stop fetching each market while it is shut for the weekend
 watchlist:
   - symbol: XAUUSD
     type: commodity
@@ -123,6 +124,20 @@ watchlist:
 - `provider: auto` uses the routing in the table above. `yahoo` uses only Yahoo (poll plus stream), crypto included. `tencent` uses only the Tencent feed, which is not wired up for crypto or Japanese stocks.
 - Yahoo is never polled more often than every 30 seconds per symbol, whatever `refresh_seconds` says. The stream covers the gap. In `auto` mode, US stocks, Japanese stocks and crypto also get a poll of Yahoo's quote endpoint: one request for all symbols of a kind, every 10 seconds (or `refresh_seconds`, if that is longer), in every session.
 - The daemon re-reads the config every cycle, so `add`, `remove`, `preset` and `config` take effect without a restart.
+
+### Weekend pause
+
+The daemon stops asking for a symbol while its market is shut for the weekend. Each market follows its own clock, daylight saving included:
+
+| Market | Paused from | Until |
+| --- | --- | --- |
+| US stocks and indices | Friday 20:05 New York, after post-market | Sunday 20:00 New York, when overnight trading starts |
+| Hong Kong | Friday 16:15 Hong Kong | Monday 09:00 Hong Kong |
+| Japan | Friday 16:00 Tokyo | Monday 09:00 Tokyo |
+| Gold and commodities | Friday 17:05 New York | Sunday 17:00 New York |
+| Crypto | never | |
+
+The last price stays on screen, marked `PAUSED` in the table. A symbol without a price from after the close (just added, or the laptop was asleep at the time) is still fetched until it has one. `ticker-watch config --no-weekend-pause` turns this off. Exchange holidays are not covered, and `ticker-watch watch` without a daemon fetches everything.
 
 A config written by 0.1 keeps working as it was (`provider: yahoo`, 60 seconds). To switch it to real-time:
 
