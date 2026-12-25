@@ -211,22 +211,33 @@ def config_command(
         bool | None,
         typer.Option("--stream/--no-stream", help="Overlay streaming ticks: Yahoo (US, crypto) and Coinbase (crypto)."),
     ] = None,
+    weekend_pause: Annotated[
+        bool | None,
+        typer.Option(
+            "--weekend-pause/--no-weekend-pause",
+            help="Stop fetching each market while it is shut for the weekend. Crypto never pauses.",
+        ),
+    ] = None,
 ) -> None:
     """Show the data settings, or change them when options are given."""
     if provider is not None and provider not in PROVIDER_NAMES:
         console.print(f"ticker-watch: --provider must be one of: {', '.join(PROVIDER_NAMES)}")
         raise typer.Exit(1)
     try:
-        if provider is None and refresh is None and stream is None:
+        if provider is None and refresh is None and stream is None and weekend_pause is None:
             config = load_config()
         else:
-            config = update_settings(provider=provider, refresh_seconds=refresh, stream=stream)
+            config = update_settings(
+                provider=provider, refresh_seconds=refresh, stream=stream, weekend_pause=weekend_pause
+            )
     except (ConfigNotFoundError, ValidationError) as exc:
         console.print(f"ticker-watch: {exc}")
         raise typer.Exit(1) from exc
     console.print(
         f"provider={config.provider} refresh={config.refresh_seconds}s "
-        f"stream={'on' if config.stream else 'off'} symbols={len(config.watchlist)}"
+        f"stream={'on' if config.stream else 'off'} "
+        f"weekend-pause={'on' if config.weekend_pause else 'off'} symbols={len(config.watchlist)}",
+        soft_wrap=True,
     )
 
 

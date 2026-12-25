@@ -44,6 +44,8 @@ class AppConfig(BaseModel):
     provider: ProviderName = "auto"
     # Overlay streaming sockets: Yahoo's (US and crypto) and, in auto mode, Coinbase's (crypto).
     stream: bool = True
+    # Stop fetching a symbol while its market is shut for the weekend. Crypto never pauses.
+    weekend_pause: bool = True
     watchlist: list[InstrumentConfig]
 
     @field_validator("watchlist")
@@ -72,6 +74,8 @@ class Quote(BaseModel):
     updated_at: datetime
     source: str = "yfinance"
     error: str | None = None
+    # True while the daemon is not asking for it because its market is shut for the weekend.
+    paused: bool = False
 
 
 class QuoteCache(BaseModel):

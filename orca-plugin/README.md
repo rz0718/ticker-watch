@@ -40,7 +40,7 @@ Orca started from the Dock does not see your shell `PATH`, so the plugin also lo
 No build step: Orca loads the TypeScript as written.
 
 ```sh
-orca plugin test .         # 25 tests: formatting, worker, panel
+orca plugin test .         # 26 tests: formatting, worker, panel
 orca plugin check .        # renders the panel in each scenario of src/panel.check.ts
 npx -p typescript tsc -p . # type-check
 orca plugin dev watch .    # load into Orca, reload on save

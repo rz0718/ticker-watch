@@ -199,6 +199,7 @@ def update_settings(
     provider: ProviderName | None = None,
     refresh_seconds: int | None = None,
     stream: bool | None = None,
+    weekend_pause: bool | None = None,
     path: Path | None = None,
 ) -> AppConfig:
     config = load_config(path)
@@ -209,6 +210,8 @@ def update_settings(
         data["refresh_seconds"] = refresh_seconds
     if stream is not None:
         data["stream"] = stream
+    if weekend_pause is not None:
+        data["weekend_pause"] = weekend_pause
     next_config = AppConfig.model_validate(data)
     save_config(next_config, path)
     return next_config

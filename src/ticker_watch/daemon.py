@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -25,7 +25,8 @@ from ticker_watch.cache import (
 )
 from ticker_watch.config import load_config
 from ticker_watch.engine import QuoteEngine, QuoteProvider
-from ticker_watch.models import AppConfig, Quote
+from ticker_watch.models import AppConfig, InstrumentConfig, Quote
+from ticker_watch.sessions import weekend_start
 
 # The first cycle waits for every source so the first cache written is complete.
 FIRST_CYCLE_WAIT_SECONDS = 20.0
@@ -45,6 +46,11 @@ class DaemonState:
     cache_stale: bool | None
 
 
+def _now() -> datetime:
+    # Indirection so tests can pick the day of the week.
+    return datetime.now(timezone.utc)
+
+
 def run_daemon_loop(
     *,
     provider: QuoteProvider | None = None,
@@ -54,7 +60,11 @@ def run_daemon_loop(
     logger = _logger()
     engine: QuoteEngine | None = None
     engine_config: AppConfig | None = None
+    watched: AppConfig | None = None
     known_errors: dict[str, str | None] = {}
+    # What was last shown per symbol. None until the first cycle.
+    last: dict[str, Quote] | None = None
+    paused: list[str] = []
     last_failure: str | None = None
     completed = 0
 
@@ -65,24 +75,44 @@ def run_daemon_loop(
             try:
                 config = load_config()
                 refresh_seconds = config.refresh_seconds
-                first_cycle = engine is None or config != engine_config
+                if config != watched:
+                    watched = config
+                    known_errors = {}
+                now = _now()
+                if last is None:
+                    # A daemon started during the weekend need not fetch what is already final.
+                    last = _held_quotes(config, _cached_quotes(), now)
+                held = _held_quotes(config, last, now)
+                if list(held) != paused:
+                    paused = list(held)
+                    logger.info("paused for the weekend: %s", " ".join(paused) or "nothing")
+
+                active = [item for item in config.watchlist if item.symbol not in held]
+                active_config = config.model_copy(update={"watchlist": active})
+                first_cycle = active_config != engine_config
                 if first_cycle:
-                    # Config edits (add/remove/config) take effect without a restart.
+                    # Config edits (add/remove/config) take effect without a restart, and
+                    # so do markets that close or reopen around the weekend.
                     if engine is not None:
                         engine.close()
-                    engine = QuoteEngine(config, provider=provider, logger=logger)
-                    engine_config = config
-                    known_errors = {}
-                    logger.info("watching %s", engine.describe())
+                        engine = None
+                    if active:
+                        engine = QuoteEngine(active_config, provider=provider, logger=logger)
+                        logger.info("watching %s", engine.describe())
+                    engine_config = active_config
 
                 wait = (
                     FIRST_CYCLE_WAIT_SECONDS
                     if first_cycle
                     else min(refresh_seconds * 0.8, MAX_CYCLE_WAIT_SECONDS)
                 )
-                quotes = engine.refresh(wait=wait)
-                write_cache(build_cache(config, quotes, engine.source))
-                _log_changes(logger, quotes, known_errors)
+                fetched = engine.refresh(wait=wait) if engine is not None else []
+                shown = held | {quote.symbol: _keep_price(quote, last) for quote in fetched}
+                quotes = [shown[item.symbol] for item in config.watchlist]
+                last = shown
+                source = engine.source if engine is not None else _sources(quotes)
+                write_cache(build_cache(config, quotes, source))
+                _log_changes(logger, fetched, known_errors)
                 if last_failure is not None:
                     logger.info("daemon refresh recovered")
                     last_failure = None
@@ -100,6 +130,47 @@ def run_daemon_loop(
     finally:
         if engine is not None:
             engine.close()
+
+
+def _cached_quotes() -> dict[str, Quote]:
+    try:
+        return {quote.symbol: quote for quote in read_cache().quotes}
+    except (CacheNotFoundError, CacheReadError):
+        return {}
+
+
+def _held_quotes(config: AppConfig, last: dict[str, Quote], now: datetime) -> dict[str, Quote]:
+    """The quotes that stand until their market reopens after the weekend."""
+    if not config.weekend_pause:
+        return {}
+    held = {}
+    for item in config.watchlist:
+        quote = last.get(item.symbol)
+        if quote is not None and _is_final(quote, item, now):
+            held[item.symbol] = quote.model_copy(
+                update={"name": item.name or quote.name, "market_state": "CLOSED", "paused": True}
+            )
+    return held
+
+
+def _is_final(quote: Quote, item: InstrumentConfig, now: datetime) -> bool:
+    # A price confirmed before the close (the laptop slept through it) may not be the last one.
+    if quote.error or quote.type != item.type:
+        return False
+    start = weekend_start(item.symbol, item.type, now)
+    return start is not None and quote.updated_at >= start
+
+
+def _keep_price(quote: Quote, last: dict[str, Quote]) -> Quote:
+    """A new engine knows no prices yet: until it does, keep the one on display."""
+    previous = last.get(quote.symbol)
+    if quote.error and previous is not None and not previous.error and previous.type == quote.type:
+        return previous.model_copy(update={"paused": False})
+    return quote
+
+
+def _sources(quotes: list[Quote]) -> str:
+    return "+".join(dict.fromkeys(quote.source for quote in quotes))
 
 
 def _log_changes(logger: logging.Logger, quotes: list[Quote], known: dict[str, str | None]) -> None:
