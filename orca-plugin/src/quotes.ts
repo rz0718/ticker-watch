@@ -50,15 +50,14 @@ const LAG_MIN_MS = 90_000
 const SESSION_TAGS: Record<string, string> = { pre: 'pre', post: 'post', overnight: 'ovn' }
 const LABELS: Record<string, string> = { XAUUSD: 'XAU', XAGUSD: 'XAG' }
 
-export const TYPE_TITLES: Record<string, string> = {
+const MARKET_TITLES: Record<string, string> = {
   commodity: 'Gold and commodities',
-  index: 'Indices',
   us: 'US',
   hk: 'Hong Kong',
   jp: 'Japan',
   crypto: 'Crypto'
 }
-export const TYPE_ORDER = ['commodity', 'index', 'us', 'hk', 'jp', 'crypto']
+const MARKET_ORDER = ['commodity', 'us', 'hk', 'jp', 'crypto']
 
 function time(value: unknown): number | null {
   if (typeof value !== 'string') return null
@@ -164,6 +163,34 @@ export function sessionTag(quote: Quote): string {
   return SESSION_TAGS[quote.session ?? ''] ?? ''
 }
 
+/** The market whose hours a quote follows; mirrors market_of in src/ticker_watch/symbols.py. */
+function marketOf(quote: Quote): string {
+  if (quote.type !== 'index') return quote.type
+  return quote.symbol.startsWith('^HS') ? 'hk' : 'us'
+}
+
+/** `closed`, `pre`, `post`, `ovn`, or empty for a price from regular trading. */
+function statusOf(quote: Quote): string {
+  return quote.marketState === 'CLOSED' ? 'closed' : sessionTag(quote)
+}
+
+/** The status most of a market's quotes share. It is `closed` only when all of them are. */
+function sharedStatus(quotes: Quote[]): string {
+  const statuses = quotes.filter((quote) => !quote.error).map(statusOf)
+  const trading = statuses.filter((status) => status !== 'closed')
+  if (trading.length === 0) return statuses.length ? 'closed' : ''
+  const count = (status: string) => trading.filter((other) => other === status).length
+  return trading.reduce((best, status) => (count(status) > count(best) ? status : best))
+}
+
+/** What a row says next to its symbol: only a status that differs from its market's. */
+export function ownStatus(quote: Quote, marketStatus: string): string {
+  const status = statusOf(quote)
+  if (quote.error || status === marketStatus) return ''
+  // A regular-session price in a market that is, say, in pre-market.
+  return status || 'regular'
+}
+
 export function toneOf(quote: Quote): Tone {
   if (quote.error || quote.price === null) return 'warning'
   if (quote.changePercent === null || quote.changePercent === 0) return 'neutral'
@@ -229,18 +256,16 @@ export function statusSlots(
   return slots
 }
 
-/** Quotes grouped by asset class, in a fixed order, for the panel. */
-export function grouped(snapshot: Snapshot): { type: string; title: string; quotes: Quote[] }[] {
-  const types = [...TYPE_ORDER, ...snapshot.quotes.map((quote) => quote.type)]
-  const seen = new Set<string>()
-  const groups: { type: string; title: string; quotes: Quote[] }[] = []
-  for (const type of types) {
-    if (seen.has(type)) continue
-    seen.add(type)
-    const quotes = snapshot.quotes.filter((quote) => quote.type === type)
-    if (quotes.length) groups.push({ type, title: TYPE_TITLES[type] ?? type, quotes })
-  }
-  return groups
+export type MarketGroup = { market: string; title: string; status: string; quotes: Quote[] }
+
+/** Quotes grouped by market, in a fixed order, for the panel. Indices go with their market. */
+export function grouped(snapshot: Snapshot): MarketGroup[] {
+  const markets = new Set([...MARKET_ORDER, ...snapshot.quotes.map(marketOf)])
+  return [...markets].flatMap((market) => {
+    const quotes = snapshot.quotes.filter((quote) => marketOf(quote) === market)
+    if (quotes.length === 0) return []
+    return [{ market, title: MARKET_TITLES[market] ?? market, status: sharedStatus(quotes), quotes }]
+  })
 }
 
 /** What `ticker-watch add` accepts: letters, digits and the punctuation real symbols use. */
