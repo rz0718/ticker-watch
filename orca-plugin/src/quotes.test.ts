@@ -4,6 +4,7 @@ import {
   grouped,
   isLagging,
   isValidSymbol,
+  ownStatus,
   parseCache,
   statusSlots,
   type Snapshot
@@ -123,14 +124,13 @@ test('a quote that stopped updating gets a question mark', () => {
   assert.equal(slots(snapshot, 0)[0]?.text, 'XAU 3,675.54? ▲0.5%')
 })
 
-test('groups quotes by asset class in a fixed order', () => {
+test('groups quotes by market in a fixed order, indices included', () => {
   assert.deepEqual(
     grouped(fresh()).map((group) => [group.title, group.quotes.map((quote) => quote.symbol)]),
     [
       ['Gold and commodities', ['XAUUSD']],
-      ['Indices', ['^HSI']],
       ['US', ['NVDA', 'AAPL', 'NOPE']],
-      ['Hong Kong', ['0700.HK']],
+      ['Hong Kong', ['^HSI', '0700.HK']],
       ['Crypto', ['BTC-USD']]
     ]
   )
@@ -141,8 +141,39 @@ test('Japanese stocks get their own group after Hong Kong', () => {
   snapshot.quotes.push({ ...snapshot.quotes[4], symbol: '6525.T', type: 'jp' })
   assert.deepEqual(
     grouped(snapshot).map((group) => group.title),
-    ['Gold and commodities', 'Indices', 'US', 'Hong Kong', 'Japan', 'Crypto']
+    ['Gold and commodities', 'US', 'Hong Kong', 'Japan', 'Crypto']
   )
+})
+
+/** The US group's status, and what each of its rows adds, for `[marketState, session]` pairs. */
+function usStatuses(...rows: [string, string | null][]): [string, string[]] {
+  const snapshot = fresh()
+  const nvda = snapshot.quotes[2]!
+  snapshot.quotes = rows.map(([marketState, session]) => ({ ...nvda, marketState, session }))
+  const us = grouped(snapshot)[0]!
+  return [us.status, us.quotes.map((quote) => ownStatus(quote, us.status))]
+}
+
+test('a market says its status once and rows only say what differs', () => {
+  assert.deepEqual(usStatuses(['POST', 'post'], ['POST', 'post']), ['post', ['', '']])
+  assert.deepEqual(usStatuses(['OPEN', null], ['OPEN', null]), ['', ['', '']])
+  // The weekend: the last price is a post-market one, but the market is closed.
+  assert.deepEqual(usStatuses(['CLOSED', 'post'], ['CLOSED', null]), ['closed', ['', '']])
+  // Overnight trading that most of the watchlist has no prices for.
+  assert.deepEqual(
+    usStatuses(['CLOSED', 'post'], ['CLOSED', 'post'], ['OVERNIGHT', 'overnight']),
+    ['ovn', ['closed', 'closed', '']]
+  )
+  // One symbol has not traded in pre-market yet.
+  assert.deepEqual(usStatuses(['PRE', 'pre'], ['PRE', null], ['PRE', 'pre']), ['pre', ['', 'regular', '']])
+})
+
+test('a symbol without data does not decide the status of its market', () => {
+  const snapshot = fresh()
+  snapshot.quotes = [snapshot.quotes[6]!, snapshot.quotes[3]!]
+  const us = grouped(snapshot)[0]!
+  assert.equal(us.status, 'closed')
+  assert.equal(ownStatus(us.quotes[0]!, us.status), '')
 })
 
 test('symbols are checked before they reach the command line', () => {

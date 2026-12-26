@@ -3,7 +3,7 @@
 Puts the `ticker-watch` quotes inside [Orca](https://github.com/stablyai/orca):
 
 - **Status bar:** up to four quotes at a time, each coloured by direction, rotating through the watchlist. Pressing one toggles the right sidebar.
-- **Sidebar panel:** the whole watchlist grouped by asset class, with a button to start the daemon when prices are out of date, and an Edit mode to add and remove symbols.
+- **Sidebar panel:** the whole watchlist grouped by market, with each market's status (`closed`, `pre`, `post`, `ovn`) next to its name and only the exceptions on a symbol, plus a button to start the daemon when prices are out of date, and an Edit mode to add and remove symbols.
 - **Command palette:** `Ticker Watch: Start Daemon`.
 
 The plugin fetches nothing itself. It reads the cache the `ticker-watch` daemon keeps fresh (`~/.cache/ticker-watch/latest.json`) once a second, so what Orca shows is what `ticker-watch status` shows. It works with a cache written by 0.1 as well as 0.2.
@@ -40,7 +40,7 @@ Orca started from the Dock does not see your shell `PATH`, so the plugin also lo
 No build step: Orca loads the TypeScript as written.
 
 ```sh
-orca plugin test .         # 26 tests: formatting, worker, panel
+orca plugin test .         # 28 tests: formatting, worker, panel
 orca plugin check .        # renders the panel in each scenario of src/panel.check.ts
 npx -p typescript tsc -p . # type-check
 orca plugin dev watch .    # load into Orca, reload on save
