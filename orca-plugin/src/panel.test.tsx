@@ -7,7 +7,7 @@ import { sampleCache } from './sample'
 const fresh = () => parseCache(sampleCache(new Date()), Date.now())
 const stale = () => parseCache(sampleCache(new Date(Date.now() - 3_600_000)), Date.now())
 
-test('lists quotes by asset class with their change', async () => {
+test('lists quotes by market with their change', async () => {
   const view = await mount(panel, { host: mockHost({ requests: { 'quotes.get': fresh() } }) })
 
   for (const text of ['Gold and commodities', 'Hong Kong', 'XAU', '3,675.54', '▲0.5%', 'Tencent', '▼0.6%', 'ovn', 'no data']) {

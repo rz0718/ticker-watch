@@ -27,7 +27,7 @@ import {
   grouped,
   isLagging,
   isValidSymbol,
-  sessionTag,
+  ownStatus,
   toneOf,
   type Quote,
   type Snapshot
@@ -85,23 +85,28 @@ export function setup(ctx: PanelContext): void {
     )
 }
 
-function QuoteRow(props: { quote: Quote; data: Snapshot; edit: boolean }) {
-  const { quote, data, edit } = props
+function Status(props: { status: string }) {
+  const { status } = props
+  if (!status) return null
+  return status === 'closed' || status === 'regular' ? (
+    <Text muted size="xs">
+      {status}
+    </Text>
+  ) : (
+    <Badge tone="accent">{status}</Badge>
+  )
+}
+
+function QuoteRow(props: { quote: Quote; marketStatus: string; data: Snapshot; edit: boolean }) {
+  const { quote, marketStatus, data, edit } = props
   const failed = quote.error !== null || quote.price === null
-  const tag = sessionTag(quote)
-  const closed = quote.marketState === 'CLOSED'
   return (
     <Box direction="row" justify="between" align="center" gap="sm">
       {/* The name gives way (and truncates) so the price never wraps. */}
       <Box direction="column" grow shrink minWidth={0}>
         <Row gap="xs" align="center">
           <Text weight="semibold">{compactLabel(quote)}</Text>
-          {tag ? <Badge tone="accent">{tag}</Badge> : null}
-          {closed ? (
-            <Text muted size="xs">
-              closed
-            </Text>
-          ) : null}
+          <Status status={ownStatus(quote, marketStatus)} />
         </Row>
         {quote.name !== quote.symbol ? (
           <Text muted size="xs" truncate>
@@ -213,11 +218,14 @@ export default function Panel() {
       {hasQuotes
         ? grouped(data).map((group) => (
             <Stack gap="xs">
-              <Text muted size="xs" weight="medium">
-                {group.title}
-              </Text>
+              <Row gap="xs" align="center">
+                <Text muted size="xs" weight="medium">
+                  {group.title}
+                </Text>
+                <Status status={group.status} />
+              </Row>
               {group.quotes.map((quote) => (
-                <QuoteRow quote={quote} data={data} edit={edit} />
+                <QuoteRow quote={quote} marketStatus={group.status} data={data} edit={edit} />
               ))}
             </Stack>
           ))
