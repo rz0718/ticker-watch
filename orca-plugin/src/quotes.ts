@@ -169,26 +169,48 @@ function marketOf(quote: Quote): string {
   return quote.symbol.startsWith('^HS') ? 'hk' : 'us'
 }
 
-/** `closed`, `pre`, `post`, `ovn`, or empty for a price from regular trading. */
-function statusOf(quote: Quote): string {
-  return quote.marketState === 'CLOSED' ? 'closed' : sessionTag(quote)
+export type Status = 'Open' | 'Lunch break' | 'Pre-market' | 'After hours' | 'Overnight' | 'Closed'
+
+const STATUSES: Record<string, Status> = {
+  OPEN: 'Open',
+  LUNCH: 'Lunch break',
+  PRE: 'Pre-market',
+  POST: 'After hours',
+  OVERNIGHT: 'Overnight',
+  CLOSED: 'Closed',
+  // Yahoo's own words, when it is the only source.
+  REGULAR: 'Open',
+  PREPRE: 'Closed',
+  POSTPOST: 'Closed'
 }
 
-/** The status most of a market's quotes share. It is `closed` only when all of them are. */
-function sharedStatus(quotes: Quote[]): string {
-  const statuses = quotes.filter((quote) => !quote.error).map(statusOf)
-  const trading = statuses.filter((status) => status !== 'closed')
-  if (trading.length === 0) return statuses.length ? 'closed' : ''
-  const count = (status: string) => trading.filter((other) => other === status).length
+function statusOf(quote: Quote): Status | null {
+  return STATUSES[quote.marketState ?? ''] ?? null
+}
+
+/** What most of a market's quotes say. It is `Closed` only when all of them are; null when none say. */
+function sharedStatus(quotes: Quote[]): Status | null {
+  const statuses = quotes.flatMap((quote) => statusOf(quote) ?? [])
+  const trading = statuses.filter((status) => status !== 'Closed')
+  if (trading.length === 0) return statuses.length ? 'Closed' : null
+  const count = (status: Status) => trading.filter((other) => other === status).length
   return trading.reduce((best, status) => (count(status) > count(best) ? status : best))
 }
 
-/** What a row says next to its symbol: only a status that differs from its market's. */
-export function ownStatus(quote: Quote, marketStatus: string): string {
+/** Which trading a row's price is from, said only when that is not what its market is doing now. */
+export function ownStatus(quote: Quote, market: Status | null): string {
   const status = statusOf(quote)
-  if (quote.error || status === marketStatus) return ''
-  // A regular-session price in a market that is, say, in pre-market.
-  return status || 'regular'
+  if (quote.error || status === null) return ''
+  if (status === 'Closed') return market === 'Closed' ? '' : 'Closed'
+  const session = STATUSES[(quote.session ?? '').toUpperCase()]
+  if (session) return session === market ? '' : session
+  // In pre-market, say, a symbol whose last price is still the regular close.
+  return market === 'Open' || market === 'Lunch break' ? '' : 'Regular'
+}
+
+/** True when the price cannot move, because its market is closed or it does not trade in this session. */
+export function isClosed(quote: Quote): boolean {
+  return statusOf(quote) === 'Closed'
 }
 
 export function toneOf(quote: Quote): Tone {
@@ -256,7 +278,7 @@ export function statusSlots(
   return slots
 }
 
-export type MarketGroup = { market: string; title: string; status: string; quotes: Quote[] }
+export type MarketGroup = { market: string; title: string; status: Status | null; quotes: Quote[] }
 
 /** Quotes grouped by market, in a fixed order, for the panel. Indices go with their market. */
 export function grouped(snapshot: Snapshot): MarketGroup[] {

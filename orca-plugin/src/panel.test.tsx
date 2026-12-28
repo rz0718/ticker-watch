@@ -10,7 +10,7 @@ const stale = () => parseCache(sampleCache(new Date(Date.now() - 3_600_000)), Da
 test('lists quotes by market with their change', async () => {
   const view = await mount(panel, { host: mockHost({ requests: { 'quotes.get': fresh() } }) })
 
-  for (const text of ['Gold and commodities', 'Hong Kong', 'XAU', '3,675.54', '▲0.5%', 'Tencent', '▼0.6%', 'ovn', 'no data']) {
+  for (const text of ['Gold and commodities', 'Hong Kong', 'XAU', '3,675.54', '▲0.5%', 'Tencent', '▼0.6%', /Overnight/, /Open/, '· Closed', 'no data']) {
     assert.ok(view.find({ text }), `missing "${text}"`)
   }
   // Nothing to act on while the daemon is healthy.

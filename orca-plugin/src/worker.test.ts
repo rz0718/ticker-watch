@@ -15,6 +15,8 @@ beforeEach(async () => {
   cachePath = join(dir, 'latest.json')
 })
 afterEach(async () => {
+  // A test that failed midway left the worker's timer running, which keeps Node from exiting.
+  main.deactivate()
   await rm(dir, { recursive: true, force: true })
 })
 
@@ -22,13 +24,16 @@ type Update = { id: string; text?: string; tone?: string; visible?: boolean }
 const updates = (host: ReturnType<typeof mockHost>) => host.callsOf('statusBar.update') as Update[]
 
 test('reads the cache, fills the status bar and answers the panel', async () => {
-  await writeFile(cachePath, sampleCache(new Date()), 'utf8')
-  const host = mockHost({ settings: { cachePath, rotateSeconds: 120, statusBarSymbols: 2 } })
+  // One page of quotes: with more, the clock decides which page is showing.
+  const cache = JSON.parse(sampleCache(new Date()))
+  cache.quotes = cache.quotes.slice(0, 2)
+  await writeFile(cachePath, JSON.stringify(cache), 'utf8')
+  const host = mockHost({ settings: { cachePath, statusBarSymbols: 2 } })
   const worker = await mountWorker(main, { host })
 
   const snapshot = await worker.request('quotes.get')
   assert.equal(snapshot.state, 'ok')
-  assert.equal(snapshot.quotes.length, 7)
+  assert.equal(snapshot.quotes.length, 2)
 
   const shown = updates(host)
   // Two items visible, the other two hidden; each sent once, not once per tick.
