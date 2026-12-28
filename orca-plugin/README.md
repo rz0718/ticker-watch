@@ -3,7 +3,7 @@
 Puts the `ticker-watch` quotes inside [Orca](https://github.com/stablyai/orca):
 
 - **Status bar:** up to four quotes at a time, each coloured by direction, rotating through the watchlist. Pressing one toggles the right sidebar.
-- **Sidebar panel:** the whole watchlist grouped by market, with each market's status (`closed`, `pre`, `post`, `ovn`) next to its name and only the exceptions on a symbol, plus a button to start the daemon when prices are out of date, and an Edit mode to add and remove symbols.
+- **Sidebar panel:** the whole watchlist grouped by market. A header per market says whether it is open, on lunch break, in pre-market, after hours or overnight trading, or closed; a symbol only says so when it differs, and prices that cannot move are lighter. There is a button to start the daemon when prices are out of date, and an Edit mode to add and remove symbols.
 - **Command palette:** `Ticker Watch: Start Daemon`.
 
 The plugin fetches nothing itself. It reads the cache the `ticker-watch` daemon keeps fresh (`~/.cache/ticker-watch/latest.json`) once a second, so what Orca shows is what `ticker-watch status` shows. It works with a cache written by 0.1 as well as 0.2.

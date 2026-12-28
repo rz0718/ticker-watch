@@ -1,7 +1,6 @@
 // No build step: Orca strips the types and compiles the JSX when the panel loads.
 import {
   atom,
-  Badge,
   Box,
   Button,
   Callout,
@@ -9,6 +8,8 @@ import {
   Heading,
   IconButton,
   Input,
+  List,
+  ListItem,
   plugin,
   read,
   RelativeTime,
@@ -25,12 +26,14 @@ import {
   formatChange,
   formatPrice,
   grouped,
+  isClosed,
   isLagging,
   isValidSymbol,
   ownStatus,
   toneOf,
   type Quote,
-  type Snapshot
+  type Snapshot,
+  type Status
 } from './quotes'
 
 /** What the worker last read from the daemon's cache; null until it answers. */
@@ -40,6 +43,9 @@ const draft = atom('draft', '')
 /** The outcome of the last button press, shown until the next one. */
 const notice = atom<{ ok: boolean; message: string } | null>(null)
 const busy = atom(false)
+
+/** Fits a change such as ▼12.3%, in pixels. */
+const CHANGE_WIDTH = 60
 
 async function run(action: () => Promise<{ ok: boolean; message: string }>): Promise<void> {
   if (read(busy)) return
@@ -85,45 +91,75 @@ export function setup(ctx: PanelContext): void {
     )
 }
 
-function Status(props: { status: string }) {
-  const { status } = props
-  if (!status) return null
-  return status === 'closed' || status === 'regular' ? (
-    <Text muted size="xs">
-      {status}
-    </Text>
-  ) : (
-    <Badge tone="accent">{status}</Badge>
+function MarketHeader(props: { title: string; status: Status | null }) {
+  const { title, status } = props
+  const closed = status === 'Closed' || status === 'Lunch break'
+  return (
+    // A current list row, for its grey: high-contrast themes draw every neutral Box background in
+    // the panel's own colour.
+    <List label={title}>
+      <ListItem current>
+        <Box direction="row" justify="between" align="center" gap="sm">
+          <Box shrink minWidth={0}>
+            <Text weight="semibold" truncate>
+              {title}
+            </Text>
+          </Box>
+          {status === null ? null : (
+            <Box shrink={false}>
+              <Text muted={closed} size="xs" weight="medium">
+                {closed ? '○' : status === 'Open' ? '●' : '◐'} {status}
+              </Text>
+            </Box>
+          )}
+        </Box>
+      </ListItem>
+    </List>
   )
 }
 
-function QuoteRow(props: { quote: Quote; marketStatus: string; data: Snapshot; edit: boolean }) {
-  const { quote, marketStatus, data, edit } = props
+function QuoteRow(props: { quote: Quote; market: Status | null; data: Snapshot; edit: boolean }) {
+  const { quote, market, data, edit } = props
   const failed = quote.error !== null || quote.price === null
+  const own = ownStatus(quote, market)
   return (
-    <Box direction="row" justify="between" align="center" gap="sm">
-      {/* The name gives way (and truncates) so the price never wraps. */}
-      <Box direction="column" grow shrink minWidth={0}>
-        <Row gap="xs" align="center">
+    <Box direction="row" justify="between" align="center" gap="sm" paddingX="sm">
+      {/* Only the name gives way (and truncates): the rest stays whole, on one line. */}
+      <Box direction="row" gap="xs" align="center" grow shrink minWidth={0}>
+        <Box shrink={false}>
           <Text weight="semibold">{compactLabel(quote)}</Text>
-          <Status status={ownStatus(quote, marketStatus)} />
-        </Row>
+        </Box>
         {quote.name !== quote.symbol ? (
-          <Text muted size="xs" truncate>
-            {quote.name}
-          </Text>
+          <Box shrink minWidth={0}>
+            <Text muted size="xs" truncate>
+              {quote.name}
+            </Text>
+          </Box>
+        ) : null}
+        {own ? (
+          <Box shrink={false}>
+            <Text muted size="xs">
+              · {own}
+            </Text>
+          </Box>
         ) : null}
       </Box>
       <Box direction="row" gap="xs" align="center" shrink={false}>
         {failed ? (
-          <Badge tone="warning">no data</Badge>
+          <Text tone="warning" size="xs">
+            no data
+          </Text>
         ) : (
           <>
-            <Text>
+            {/* The weight tells them apart in themes whose muted text is as dark as the rest. */}
+            <Text muted={isClosed(quote)} weight={isClosed(quote) ? 'regular' : 'medium'}>
               {formatPrice(quote.price)}
               {isLagging(quote, data) ? '?' : ''}
             </Text>
-            <Badge tone={toneOf(quote)}>{formatChange(quote)}</Badge>
+            {/* One width for every change, so the prices line up. */}
+            <Box direction="row" justify="end" width={CHANGE_WIDTH}>
+              <Text tone={toneOf(quote)}>{formatChange(quote)}</Text>
+            </Box>
           </>
         )}
         {edit ? (
@@ -218,14 +254,9 @@ export default function Panel() {
       {hasQuotes
         ? grouped(data).map((group) => (
             <Stack gap="xs">
-              <Row gap="xs" align="center">
-                <Text muted size="xs" weight="medium">
-                  {group.title}
-                </Text>
-                <Status status={group.status} />
-              </Row>
+              <MarketHeader title={group.title} status={group.status} />
               {group.quotes.map((quote) => (
-                <QuoteRow quote={quote} marketStatus={group.status} data={data} edit={edit} />
+                <QuoteRow quote={quote} market={group.status} data={data} edit={edit} />
               ))}
             </Stack>
           ))
