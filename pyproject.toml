@@ -8,6 +8,7 @@ version = "0.2.0"
 description = "Real-time terminal quote monitor for US stocks, Hong Kong stocks, gold and crypto."
 readme = "README.md"
 requires-python = ">=3.10"
+license = { text = "MIT" }
 dependencies = [
   "typer>=0.12",
   "rich>=13",

@@ -11,6 +11,12 @@ It keeps a compact price line visible while you work: in tmux, in the Claude Cod
 Python 3.10 or newer.
 
 ```bash
+uv tool install git+https://github.com/rz0718/ticker-watch
+```
+
+From a clone, for development:
+
+```bash
 pip install -e ".[dev]"
 ```
 
@@ -252,3 +258,7 @@ The Orca plugin has its own tests and checks; see [orca-plugin/README.md](orca-p
 ## Safety
 
 Read-only: no orders, and no account data. No login or key is needed; the optional Longbridge login is used for quotes only. It makes plain HTTPS requests to Yahoo Finance (through `yfinance`) and to Tencent's public quote endpoint (`qt.gtimg.cn`), and, when `stream` is on, opens one WebSocket to Yahoo's streamer and, for crypto in `auto` mode, one to Coinbase's public feed (`ws-feed.exchange.coinbase.com`).
+
+## License
+
+MIT
